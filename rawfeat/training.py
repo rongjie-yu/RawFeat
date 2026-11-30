@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import copy
 import json
+import math
 import random
 import signal
 import sys
@@ -27,15 +30,15 @@ from .checkpoint import (
 )
 from .config import load_config
 from .correspondences import sample_correspondences
-from .data import PairGenerator, PairRequest, image_paths
-from .features import extract_features
+from .data import PairGenerator, PairRequest, image_paths, prepare_pair_images
+from .features import extract_keypoints_numpy
 from .losses import pair_losses
 from .model import RawFeatureExtractor
 from .noise import CanonELD
 from .runtime import configure_fp32
 from .schedules import matching_coefficient, sample_ratio, update_schedule
 from .sensor import sample_rgb_gain
-from .teacher import load_teacher
+from .teacher import load_teacher, teacher_logits_only
 from .validation import evaluate
 
 
@@ -160,6 +163,66 @@ def point_pairs(teacher_features: list[dict[str, torch.Tensor]], pair: dict[str,
     return (torch.from_numpy(a).to(device), torch.from_numpy(b).to(device)), counts
 
 
+class _MicrobatchPrefetcher:
+    """Deterministic multi-threaded CPU prefetcher for crop_rgb + dual-view appearance."""
+
+    def __init__(
+        self,
+        paths: list[Path],
+        config: dict[str, Any],
+        start_step: int,
+        stop_step: int,
+        *,
+        workers: int = 8,
+        prefetch_microbatches: int = 4,
+    ) -> None:
+        self.paths = paths
+        self.config = config
+        self.batch_pairs = int(config["batch_pairs"])
+        self.accumulation = int(config["accumulation"])
+        self.effective_batch = self.batch_pairs * self.accumulation
+        self.stop_step = stop_step
+        self._next_step = start_step
+        self._next_micro = 0
+        self._executor = ThreadPoolExecutor(max_workers=workers)
+        self._queue: deque[tuple[int, int, list[PairRequest], list[int], list[Future]]] = deque()
+        for _ in range(prefetch_microbatches):
+            if not self._enqueue_one():
+                break
+
+    def _enqueue_one(self) -> bool:
+        if self._next_step >= self.stop_step:
+            return False
+        step_index = self._next_step
+        micro = self._next_micro
+        cursor = step_index * self.effective_batch + micro * self.batch_pairs
+        requests: list[PairRequest] = []
+        corr_seeds: list[int] = []
+        futures: list[Future] = []
+        for slot in range(self.batch_pairs):
+            req, cseed = training_request(self.paths, self.config["seed"], cursor + slot, step_index, self.config)
+            requests.append(req)
+            corr_seeds.append(cseed)
+            futures.append(self._executor.submit(prepare_pair_images, req))
+        self._queue.append((step_index, micro, requests, corr_seeds, futures))
+        self._next_micro += 1
+        if self._next_micro >= self.accumulation:
+            self._next_micro = 0
+            self._next_step += 1
+        return True
+
+    def next(self, expected_step: int, expected_micro: int) -> tuple[list[PairRequest], list[int], list[tuple[np.ndarray, dict]]]:
+        step_index, micro, requests, corr_seeds, futures = self._queue.popleft()
+        if step_index != expected_step or micro != expected_micro:
+            raise RuntimeError(f"prefetcher desync: got ({step_index}, {micro}), expected ({expected_step}, {expected_micro})")
+        self._enqueue_one()
+        prepared = [f.result() for f in futures]
+        return requests, corr_seeds, prepared
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+
 def make_microbatch(
     generator: PairGenerator,
     teacher: torch.nn.Module,
@@ -168,34 +231,63 @@ def make_microbatch(
     step: int,
     cursor: int,
     device: torch.device,
+    *,
+    prefetched: tuple[list[PairRequest], list[int], list[tuple[np.ndarray, dict]]] | None = None,
+    sync_counts: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     active = matching_coefficient(step, config["schedule"]) > 0
-    pairs, logits_list, matches, counts, ratios = [], [], [], [], []
-    for slot in range(config["batch_pairs"]):
-        request, corr_seed = training_request(paths, config["seed"], cursor + slot, step, config)
-        pair = generator.generate(request)
-        with torch.no_grad():
-            logits, grid = teacher(pair["srgb_gray"])
-            if active:
-                features = extract_features(logits, grid, valid=pair["valid_pixels"][:, 0])
-                points, count = point_pairs(features, pair, corr_seed, device)
-                matches.append(points)
+    if prefetched is None:
+        requests, corr_seeds = [], []
+        for slot in range(config["batch_pairs"]):
+            req, corr_seed = training_request(paths, config["seed"], cursor + slot, step, config)
+            requests.append(req)
+            corr_seeds.append(corr_seed)
+        prepared_images = None
+    else:
+        requests, corr_seeds, prepared_images = prefetched
+
+    generated = generator.generate_batch(requests, prepared_images=prepared_images)
+    matches: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    counts: list[dict[str, int]] = []
+    with torch.no_grad():
+        logits = teacher_logits_only(teacher, generated["srgb_gray"])
+        if active:
+            keypoints = extract_keypoints_numpy(logits, valid=generated["valid_pixels"][:, 0])
+            valid_np = generated["valid_pixels"][:, 0].cpu().numpy()
+            homographies_np = generated["homographies"].cpu().numpy()
+            matches = []
+            for i, corr_seed in enumerate(corr_seeds):
+                a, b, count = sample_correspondences(
+                    keypoints[2 * i],
+                    keypoints[2 * i + 1],
+                    homographies_np[i],
+                    valid_np[2 * i],
+                    valid_np[2 * i + 1],
+                    np.random.default_rng(corr_seed),
+                )
+                matches.append((
+                    torch.from_numpy(a).to(device, non_blocking=True),
+                    torch.from_numpy(b).to(device, non_blocking=True),
+                ))
                 counts.append(count)
-        pairs.append(pair)
-        logits_list.append(logits)
-        ratios.extend(pair["ratios"])
+
     batch: dict[str, Any] = {
-        name: torch.cat([p[name] for p in pairs])
-        for name in ("packed", "clean_gray", "valid_cells", "valid_pixels")
+        "packed": generated["packed"],
+        "clean_gray": generated["clean_gray"],
+        "valid_cells": generated["valid_cells"],
+        "valid_pixels": generated["valid_pixels"],
+        "teacher_logits": logits,
+        "matches": matches,
     }
-    batch.update(teacher_logits=torch.cat(logits_list), matches=matches if active else None)
+    vc_sum = batch["valid_cells"].sum()
+    vp_sum = batch["valid_pixels"].sum()
     measured = {
-        "ratios": ratios,
-        "correspondences": sum(len(a) for a, _ in matches) if active else None,
+        "ratios": generated["ratios"],
+        "correspondences": sum(len(a) for a, _ in matches) if matches is not None else None,
         "teacher_points": sum(c["teacher_a"] + c["teacher_b"] for c in counts) if active else None,
         "uniform_points": sum(c["uniform"] for c in counts) if active else None,
-        "valid_cells": int(batch["valid_cells"].sum()),
-        "valid_pixels": int(batch["valid_pixels"].sum()),
+        "valid_cells": int(vc_sum) if sync_counts else vc_sum,
+        "valid_pixels": int(vp_sum) if sync_counts else vp_sum,
     }
     return batch, measured
 
@@ -353,6 +445,7 @@ def train(
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
+    prefetcher = _MicrobatchPrefetcher(paths, config, step, stop)
     try:
         for step_index in range(step, stop):
             if stop_requested:
@@ -367,21 +460,27 @@ def train(
                 group["lr"] = schedule["lr"]
             optimizer.zero_grad(set_to_none=True)
 
-            totals: dict[str, float | None] = {
-                name: None if name == "match" and schedule["matching_weight"] == 0 else 0.0
+            loss_tensors: dict[str, torch.Tensor | None] = {
+                name: None
                 for name in ("det", "occupancy", "position", "gray", "match", "total", "teacher_mass", "position_scale")
             }
             counts: dict[str, int | None] = {
                 k: None if k in ("correspondences", "teacher_points", "uniform_points") and schedule["matching_weight"] == 0 else 0
-                for k in ("correspondences", "teacher_points", "uniform_points", "valid_cells", "valid_pixels")
+                for k in ("correspondences", "teacher_points", "uniform_points")
             }
+            valid_cells_total: torch.Tensor | None = None
+            valid_pixels_total: torch.Tensor | None = None
             ratios: list[float] = []
             probe = completed == 1 or completed in boundaries or completed % config["probe_interval"] == 0
             batches = []
 
             for micro in range(accumulation):
                 cursor = step_index * effective_batch + micro * config["batch_pairs"]
-                batch, observed = make_microbatch(generator, teacher, paths, config, step_index, cursor, device)
+                prefetched = prefetcher.next(step_index, micro)
+                batch, observed = make_microbatch(
+                    generator, teacher, paths, config, step_index, cursor, device,
+                    prefetched=prefetched, sync_counts=False,
+                )
                 if probe:
                     batches.append(batch)
                 out = student(batch["packed"], compute_descriptors=schedule["matching_weight"] > 0)
@@ -393,17 +492,31 @@ def train(
                     batch["valid_pixels"],
                     batch["matches"],
                     schedule["matching_weight"],
+                    check_valid=False,
                 )
-                if not bool(torch.isfinite(losses["total"])):
-                    raise FloatingPointError(f"nonfinite loss at step {completed}, cursor {cursor}")
                 (losses["total"] / accumulation).backward()
-                for name in totals:
-                    if losses[name] is not None:
-                        totals[name] = float(totals[name]) + float(losses[name].detach()) / accumulation
+                for name in loss_tensors:
+                    val = losses[name]
+                    if val is not None:
+                        v = val.detach()
+                        loss_tensors[name] = v if loss_tensors[name] is None else (loss_tensors[name] + v)
                 ratios.extend(observed["ratios"])
                 for name in counts:
                     if observed[name] is not None:
                         counts[name] = int(counts[name]) + int(observed[name])
+                vc = observed["valid_cells"]
+                vp = observed["valid_pixels"]
+                valid_cells_total = vc if valid_cells_total is None else (valid_cells_total + vc)
+                valid_pixels_total = vp if valid_pixels_total is None else (valid_pixels_total + vp)
+
+            totals: dict[str, float | None] = {
+                name: None if tensor is None else float(tensor / accumulation)
+                for name, tensor in loss_tensors.items()
+            }
+            if totals["total"] is None or not math.isfinite(totals["total"]):
+                raise FloatingPointError(f"nonfinite loss at step {completed}")
+            counts["valid_cells"] = int(valid_cells_total) if valid_cells_total is not None else 0
+            counts["valid_pixels"] = int(valid_pixels_total) if valid_pixels_total is not None else 0
 
             norm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), grad_clip, error_if_nonfinite=True))
             clipped_count += int(norm > grad_clip)
@@ -543,6 +656,7 @@ def train(
                 if stop_requested:
                     break
     finally:
+        prefetcher.close()
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
         scalar_log.close()

@@ -25,17 +25,16 @@ def sample_descriptors(grid: torch.Tensor, points: torch.Tensor, height: int, wi
     return F.normalize(sampled[0, :, 0].T, dim=1)
 
 
-def extract_features(
+def _select_nms_numpy(
     logits: torch.Tensor,
-    descriptors: torch.Tensor,
     *,
     threshold: float = 0.005,
     nms_radius: int = 4,
     max_points: int = 1024,
     border: int = 8,
     valid: torch.Tensor | None = None,
-    crop_offset: tuple[float, float] = (0.0, 0.0),
-) -> list[dict[str, torch.Tensor]]:
+) -> tuple[list[np.ndarray], list[np.ndarray], int, int]:
+    """GPU score_map + max_pool2d NMS with a single host transfer for the whole batch."""
     scores = score_map(logits)
     n, height, width = scores.shape
     eligible = scores >= threshold
@@ -50,30 +49,103 @@ def extract_features(
     masked = scores.masked_fill(~eligible, float("-inf"))
     max_scores = F.max_pool2d(masked[:, None], 2 * nms_radius + 1, stride=1, padding=nms_radius)[:, 0]
     keep = eligible & (masked == max_scores)
-    offset = scores.new_tensor(crop_offset)
-    outputs = []
+
+    nz = torch.nonzero(keep, as_tuple=False)
+    if nz.numel() == 0:
+        empty_pts = [np.empty((0, 2), dtype=np.float32) for _ in range(n)]
+        empty_sc = [np.empty((0,), dtype=np.float32) for _ in range(n)]
+        return empty_pts, empty_sc, height, width
+
+    vals = scores[nz[:, 0], nz[:, 1], nz[:, 2]]
+    nz_cpu = nz.cpu().numpy()
+    vals_cpu = vals.cpu().numpy()
+    counts = np.bincount(nz_cpu[:, 0], minlength=n)
+    starts = np.zeros(n + 1, dtype=np.int64)
+    np.cumsum(counts, out=starts[1:])
+
+    all_points: list[np.ndarray] = []
+    all_scores: list[np.ndarray] = []
     for index in range(n):
-        y, x = torch.where(keep[index])
-        values = scores[index, y, x]
-        order = torch.argsort(values, descending=True, stable=True)
-        # Greedy tie handling retains spaced points across a plateau; choosing
-        # each pixel's smallest neighbor index would erase its whole interior.
-        candidates = torch.stack((y[order], x[order]), dim=1).cpu().numpy()
-        suppressed = np.zeros((height, width), dtype=bool)
-        selected = []
-        for rank, (cy, cx) in enumerate(candidates):
-            if len(selected) >= max_points:
-                break
-            if suppressed[cy, cx]:
-                continue
-            selected.append(rank)
-            suppressed[max(0, cy - nms_radius):cy + nms_radius + 1,
-                       max(0, cx - nms_radius):cx + nms_radius + 1] = True
-        order = order[torch.tensor(selected, device=order.device, dtype=torch.long)]
-        points = torch.stack((x[order], y[order]), dim=1).to(scores.dtype)
-        outputs.append({
+        s0, s1 = int(starts[index]), int(starts[index + 1])
+        if s0 == s1:
+            all_points.append(np.empty((0, 2), dtype=np.float32))
+            all_scores.append(np.empty((0,), dtype=np.float32))
+            continue
+        coords = nz_cpu[s0:s1, 1:3]  # (y, x) in row-major order
+        v = vals_cpu[s0:s1]
+        order = np.argsort(-v, kind="stable")
+        ordered_v = v[order]
+        # Two surviving max-pool peaks within nms_radius must have equal scores.
+        # When all surviving scores are distinct, no plateau ties exist and greedy NMS is a no-op.
+        if len(ordered_v) <= 1 or not np.any(ordered_v[:-1] == ordered_v[1:]):
+            sel_idx = order[:max_points]
+        else:
+            ordered_coords = coords[order]
+            # Greedy tie handling retains spaced points across a plateau; choosing
+            # each pixel's smallest neighbor index would erase its whole interior.
+            suppressed = np.zeros((height, width), dtype=bool)
+            selected = []
+            for rank in range(len(ordered_coords)):
+                if len(selected) >= max_points:
+                    break
+                cy = int(ordered_coords[rank, 0])
+                cx = int(ordered_coords[rank, 1])
+                if suppressed[cy, cx]:
+                    continue
+                selected.append(rank)
+                y0 = cy - nms_radius if cy > nms_radius else 0
+                x0 = cx - nms_radius if cx > nms_radius else 0
+                suppressed[y0:cy + nms_radius + 1, x0:cx + nms_radius + 1] = True
+            sel_idx = order[selected]
+        sel_yx = coords[sel_idx]
+        pts = np.stack((sel_yx[:, 1], sel_yx[:, 0]), axis=1).astype(np.float32)
+        all_points.append(pts)
+        all_scores.append(v[sel_idx].astype(np.float32, copy=False))
+    return all_points, all_scores, height, width
+
+
+def extract_keypoints_numpy(
+    logits: torch.Tensor,
+    *,
+    threshold: float = 0.005,
+    nms_radius: int = 4,
+    max_points: int = 1024,
+    border: int = 8,
+    valid: torch.Tensor | None = None,
+) -> list[np.ndarray]:
+    """Extract NMS keypoints directly as CPU float32 [K, 2] arrays without descriptor sampling."""
+    all_points, _, _, _ = _select_nms_numpy(
+        logits, threshold=threshold, nms_radius=nms_radius, max_points=max_points, border=border, valid=valid
+    )
+    return all_points
+
+
+def extract_features(
+    logits: torch.Tensor,
+    descriptors: torch.Tensor | None,
+    *,
+    threshold: float = 0.005,
+    nms_radius: int = 4,
+    max_points: int = 1024,
+    border: int = 8,
+    valid: torch.Tensor | None = None,
+    crop_offset: tuple[float, float] = (0.0, 0.0),
+    compute_descriptors: bool = True,
+) -> list[dict[str, torch.Tensor]]:
+    all_points, all_scores, height, width = _select_nms_numpy(
+        logits, threshold=threshold, nms_radius=nms_radius, max_points=max_points, border=border, valid=valid
+    )
+    device = logits.device
+    dtype = logits.dtype
+    offset = logits.new_tensor(crop_offset)
+    outputs = []
+    for index, (pts_np, sc_np) in enumerate(zip(all_points, all_scores)):
+        points = torch.from_numpy(pts_np).to(device=device, dtype=dtype)
+        item: dict[str, torch.Tensor] = {
             "points": points + offset,
-            "scores": values[order],
-            "descriptors": sample_descriptors(descriptors[index], points, height, width),
-        })
+            "scores": torch.from_numpy(sc_np).to(device=device, dtype=dtype),
+        }
+        if compute_descriptors and descriptors is not None:
+            item["descriptors"] = sample_descriptors(descriptors[index], points, height, width)
+        outputs.append(item)
     return outputs

@@ -24,3 +24,27 @@ def load_teacher(repo: str | Path, device: torch.device | str = "cuda") -> torch
     teacher.rawfeat_checkpoint_path = str(weight)
     teacher.requires_grad_(False).eval()
     return teacher.to(device)
+
+
+_SUPERPOINT_DETECTOR_ATTRS = (
+    "conv1a", "conv1b", "conv2a", "conv2b", "conv3a", "conv3b",
+    "conv4a", "conv4b", "convPa", "convPb", "relu", "pool",
+)
+
+
+def teacher_logits_only(teacher: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Run SuperPoint shared encoder and detector head only, skipping unused descriptors."""
+    if all(hasattr(teacher, attr) for attr in _SUPERPOINT_DETECTOR_ATTRS):
+        x = teacher.relu(teacher.conv1a(x))
+        x = teacher.relu(teacher.conv1b(x))
+        x = teacher.pool(x)
+        x = teacher.relu(teacher.conv2a(x))
+        x = teacher.relu(teacher.conv2b(x))
+        x = teacher.pool(x)
+        x = teacher.relu(teacher.conv3a(x))
+        x = teacher.relu(teacher.conv3b(x))
+        x = teacher.pool(x)
+        x = teacher.relu(teacher.conv4a(x))
+        x = teacher.relu(teacher.conv4b(x))
+        return teacher.convPb(teacher.relu(teacher.convPa(x)))
+    return teacher(x)[0]

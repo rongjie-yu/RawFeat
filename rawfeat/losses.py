@@ -8,7 +8,13 @@ from torch.nn import functional as F
 from .features import sample_descriptors
 
 
-def detection_terms(student: torch.Tensor, teacher: torch.Tensor, valid_cells: torch.Tensor) -> dict[str, torch.Tensor]:
+def detection_terms(
+    student: torch.Tensor,
+    teacher: torch.Tensor,
+    valid_cells: torch.Tensor,
+    *,
+    check_valid: bool = True,
+) -> dict[str, torch.Tensor]:
     """Bernoulli occupancy and mass-normalized conditional position, per view."""
     ls, lt = F.log_softmax(student, dim=1), F.log_softmax(teacher.detach(), dim=1)
     lms, lmt = torch.logsumexp(ls[:, :64], dim=1), torch.logsumexp(lt[:, :64], dim=1)
@@ -17,7 +23,7 @@ def detection_terms(student: torch.Tensor, teacher: torch.Tensor, valid_cells: t
     position = (lt[:, :64].exp() * ((lt[:, :64] - lmt[:, None]) - (ls[:, :64] - lms[:, None]))).sum(dim=1)
     valid = valid_cells.to(student.dtype)
     count = valid.sum(dim=(-2, -1))
-    if not torch.all(count > 0):
+    if check_valid and not torch.all(count > 0):
         raise ValueError("each view must contain valid detector cells")
     mass = (valid * mt).sum(dim=(-2, -1))
     position_sum = (valid * position).sum(dim=(-2, -1))
@@ -32,11 +38,19 @@ def detection_loss(student: torch.Tensor, teacher: torch.Tensor, valid_cells: to
     return (terms["occupancy"] + terms["position_mass"]).reshape(-1, 2).mean(dim=1).mean()
 
 
-def gray_loss(predicted: torch.Tensor, target: torch.Tensor, valid_pixels: torch.Tensor, epsilon: float = 0.01) -> torch.Tensor:
+def gray_loss(
+    predicted: torch.Tensor,
+    target: torch.Tensor,
+    valid_pixels: torch.Tensor,
+    epsilon: float = 0.01,
+    *,
+    check_valid: bool = True,
+) -> torch.Tensor:
     weights = valid_pixels.to(target.dtype) / (target + epsilon).square()
-    if not torch.all(weights.sum(dim=(-2, -1, -3)) > 0):
+    weight_sum = weights.sum(dim=(-2, -1, -3))
+    if check_valid and not torch.all(weight_sum > 0):
         raise ValueError("each view must contain valid grayscale pixels")
-    per_view = (weights * (predicted - target).square()).sum(dim=(-2, -1, -3)) / weights.sum(dim=(-2, -1, -3))
+    per_view = (weights * (predicted - target).square()).sum(dim=(-2, -1, -3)) / weight_sum
     return per_view.reshape(-1, 2).mean(dim=1).mean()
 
 
@@ -63,11 +77,12 @@ def pair_losses(
     student: dict[str, torch.Tensor], teacher_logits: torch.Tensor, valid_cells: torch.Tensor,
     clean_gray: torch.Tensor, valid_pixels: torch.Tensor,
     correspondences: list[tuple[torch.Tensor, torch.Tensor]] | None, matching_weight: float,
+    *, check_valid: bool = True,
 ) -> dict[str, torch.Tensor | None]:
-    terms = detection_terms(student['logits'], teacher_logits, valid_cells)
+    terms = detection_terms(student['logits'], teacher_logits, valid_cells, check_valid=check_valid)
     occupancy, position = terms['occupancy'].mean(), terms['position_mass'].mean()
     detector = occupancy + position
-    grayscale = gray_loss(student['gray'], clean_gray, valid_pixels)
+    grayscale = gray_loss(student['gray'], clean_gray, valid_pixels, check_valid=check_valid)
     matching = None
     if matching_weight > 0:
         if correspondences is None or student['logits'].shape[0] != 2 * len(correspondences):
