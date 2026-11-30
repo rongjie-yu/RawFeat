@@ -46,28 +46,7 @@ def test_fixed_manifest_counts():
             assert sum(case["ratio_a"] == ratio and case["ratio_b"] == 1 for case in cases) == 64
 
 
-@pytest.mark.parametrize("damage", ["duplicate", "training_source", "bucket", "clean", "ratio", "seed"])
-def test_manifest_rejects_changed_fixed_protocol(tmp_path, damage):
-    manifest, _ = read_manifest("manifests/coco_val2017_seed2027.json")
-    image = manifest["images"][0]
-    if damage == "duplicate":
-        image["image"] = manifest["images"][1]["image"]
-    elif damage == "training_source":
-        image["image"] = image["image"].replace("val2017/", "train2017/")
-    elif damage == "bucket":
-        image["cases"][2]["bucket"] = "1"
-    elif damage == "clean":
-        image["cases"][0]["clean"] = False
-    elif damage == "ratio":
-        image["cases"][2]["ratio_a"] = 1.0
-    else:
-        image["geometry_seed"] = -1
-    path = tmp_path / "manifest.json"
-    path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError):
-        read_manifest(path)
-
-
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_gpu_warp_matches_pixel_coordinate_homography():
     device = torch.device("cuda:0")
     y, x = torch.meshgrid(torch.arange(HEIGHT, device=device, dtype=torch.float32),

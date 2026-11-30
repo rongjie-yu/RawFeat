@@ -10,11 +10,11 @@ import torch
 from torch.nn import functional as F
 
 from .features import extract_features, sample_descriptors
-from .identity import write_json
+from .checkpoint import write_json
 from .losses import detection_terms, pair_losses
 from .metrics import pair_metrics
 from .schedules import update_schedule
-from .validation import RATIOS, cache_path, identity_digest, read_cache_identity, read_manifest
+from .validation import RATIOS, cache_path, read_manifest
 
 
 def mean_or_none(value: torch.Tensor) -> float | None:
@@ -101,10 +101,10 @@ def gray_metrics(predicted, target, valid, packed) -> dict:
 @torch.no_grad()
 def diagnose_model(model, teacher, config, output: Path, step: int, *, images: int = 16, geometry: bool = True) -> dict:
     from .training import point_pairs
-    if model.training or not 1 <= images <= 256:
-        raise ValueError('diagnostics require an eval copy and 1..256 fixed sources')
+    if model.training or images <= 0:
+        raise ValueError('diagnostics require an eval copy and positive image count')
     manifest, digest = read_manifest(config['validation_manifest'])
-    identity = read_cache_identity(config['validation_cache'], digest)
+    images = min(images, len(manifest['images']))
     device = next(model.parameters()).device
     clean_points, clean_targets = {}, {}
     rows, pair_rows, buckets = [], [], {}
@@ -159,8 +159,8 @@ def diagnose_model(model, teacher, config, output: Path, step: int, *, images: i
               if (values := [r for r in rows if not r['clean'] and r['actual_ratio'] == ratio])}
     recall = [buckets[str(r)]['mean']['formal_recall_1px'] for r in RATIOS]
     report = {'step': step, 'phase': update_schedule(max(0, step-1), config['schedule'])['phase'],
-              'optimizer_updates': 0, 'full_protocol': images == 256, 'sources': images, 'cases': images*6,
-              'cache_identity_sha256': identity_digest(identity), 'geometry_available': geometry,
+              'optimizer_updates': 0, 'full_protocol': images == len(manifest['images']), 'sources': images, 'cases': images*6,
+              'manifest_sha256': digest, 'geometry_available': geometry,
               'teacher_recall_1px': float(np.mean(recall)) if all(v is not None for v in recall) else None,
               'buckets': buckets, 'actual_ratios': actual,
               'notes': {'recall': 'teacher NMS reference, per-view average; H-AUC@1 is a separate automatic homography metric',
@@ -193,6 +193,7 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
     active = [params[i] for i in active_indices]
     weight = update_schedule(step, config['schedule'])['matching_weight']
     vectors, losses_mean = {}, {}
+    num_micro = max(1, len(batches))
     for batch in batches:
         out = tested(batch['packed'], compute_descriptors=weight > 0)
         losses = pair_losses(out, batch['teacher_logits'], batch['valid_cells'], batch['clean_gray'], batch['valid_pixels'], batch['matches'], weight)
@@ -201,12 +202,12 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
         for task, objective in objectives.items():
             if objective is None:
                 continue
-            gradients = torch.autograd.grad(objective/4, active, retain_graph=True, allow_unused=True)
+            gradients = torch.autograd.grad(objective/num_micro, active, retain_graph=True, allow_unused=True)
             full = [None]*len(params)
             for i, g in zip(active_indices, gradients): full[i] = g
             vector = flatten(full, params)
             vectors[task] = vectors.get(task, torch.zeros_like(vector)) + vector
-            losses_mean[task] = losses_mean.get(task, 0.) + float(objective.detach())/4
+            losses_mean[task] = losses_mean.get(task, 0.) + float(objective.detach())/num_micro
     total = vectors['det'] + vectors['gray']
     if 'match' in vectors: total = total + vectors['match']
     relative = float((total-vectors['total']).norm()/vectors['total'].norm())

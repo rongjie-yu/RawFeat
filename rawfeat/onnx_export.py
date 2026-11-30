@@ -17,13 +17,13 @@ import numpy as np
 import torch
 from torch import nn
 
+from .checkpoint import load_training_checkpoint
 from .export import (
     DEPLOYMENT_FORMAT,
     DEPLOYMENT_OUTPUTS,
     assert_deployment_structure,
     load_export,
 )
-from .identity import check_schema
 from .model import RawFeatureExtractor
 from .validation import file_digest
 
@@ -89,7 +89,7 @@ def load_deployment_model(
     if source_kind == "deployment":
         model = load_export(checkpoint_path, target)
     else:
-        check_schema(stored)
+        stored = load_training_checkpoint(checkpoint_path)
         model = RawFeatureExtractor().eval()
         model.load_state_dict(stored["student"], strict=True)
         model = model.to(target).eval().deploy_copy().to(target).eval()

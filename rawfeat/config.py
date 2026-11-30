@@ -1,39 +1,100 @@
-"""The current configuration schema. Historical experiment configurations are rejected."""
+"""Training configuration loading and structural validation."""
+
+from __future__ import annotations
+
 from pathlib import Path
+from typing import Any
+
 import yaml
 
-TOP_FIELDS = {'mode', 'device', 'seed', 'coco_root', 'invisp_repo', 'superpoint_repo', 'eld_calibration',
-              'validation_manifest', 'validation_cache', 'baseline_summary', 'output', 'batch_pairs',
-              'accumulation', 'weight_decay', 'gradient_clip', 'log_interval', 'validation_interval',
-              'validation_images', 'diagnostic_interval', 'diagnostic_images', 'checkpoint_interval',
-              'probe_interval', 'schedule'}
-SCHEDULE_FIELDS = {'updates', 'detection_updates', 'matching_ramp', 'lr_initial', 'lr_peak', 'lr_min',
-                   'lr_warmup', 'ratio_start', 'ratio_end'}
+
+REQUIRED_FIELDS = {
+    "mode",
+    "device",
+    "seed",
+    "coco_root",
+    "superpoint_repo",
+    "eld_calibration",
+    "output",
+    "batch_pairs",
+    "accumulation",
+    "weight_decay",
+    "gradient_clip",
+    "log_interval",
+    "validation_interval",
+    "validation_images",
+    "diagnostic_interval",
+    "diagnostic_images",
+    "checkpoint_interval",
+    "probe_interval",
+    "schedule",
+}
+OPTIONAL_FIELDS = {
+    "validation_manifest",
+    "validation_cache",
+    "baseline_summary",
+}
+SCHEDULE_FIELDS = {
+    "updates",
+    "detection_updates",
+    "matching_ramp",
+    "lr_initial",
+    "lr_peak",
+    "lr_min",
+    "lr_warmup",
+    "ratio_start",
+    "ratio_end",
+}
 
 
-def load_config(path: str | Path) -> dict:
+def load_config(path: str | Path) -> dict[str, Any]:
     config = yaml.safe_load(Path(path).read_text())
-    if not isinstance(config, dict) or set(config) != TOP_FIELDS or set(config['schedule']) != SCHEDULE_FIELDS:
-        raise ValueError('configuration must use the current staged schema; unknown/missing fields')
-    if config['mode'] not in ('formal', 'smoke'):
-        raise ValueError('mode must be formal or smoke')
-    schedule = config['schedule']
-    expected = ((100000, 50000, 5000, 2000, 5000, 40000) if config['mode'] == 'formal'
-                else (600, 300, 100, 20, 30, 240))
-    keys = ('updates', 'detection_updates', 'matching_ramp', 'lr_warmup', 'ratio_start', 'ratio_end')
-    if tuple(schedule[k] for k in keys) != expected:
-        raise ValueError('stage, LR and noise boundaries differ from the selected formal/smoke budget')
-    if (config['batch_pairs'], config['accumulation'], config['seed'], config['gradient_clip'], config['weight_decay']) != (4, 4, 42, 5., 1e-4):
-        raise ValueError('seed42, four pairs x four accumulation, clip5 and AdamW decay1e-4 are required')
-    if (schedule['lr_initial'], schedule['lr_peak'], schedule['lr_min']) != (3e-6, 3e-4, 3e-6):
-        raise ValueError('LR must remain 3e-6 -> 3e-4 -> 3e-6')
-    if config['validation_images'] != (256 if config['mode'] == 'formal' else 32):
-        raise ValueError('formal selection requires all 256 fixed sources; smoke uses 32 sources')
-    if config['diagnostic_images'] != 16:
-        raise ValueError('fixed diagnostics require 16 sources')
-    for key in ('log_interval', 'validation_interval', 'diagnostic_interval', 'checkpoint_interval', 'probe_interval'):
+    if not isinstance(config, dict):
+        raise ValueError("configuration file must decode to a mapping")
+    unknown = set(config) - (REQUIRED_FIELDS | OPTIONAL_FIELDS)
+    missing = REQUIRED_FIELDS - set(config)
+    if unknown or missing:
+        raise ValueError(f"configuration schema mismatch: missing={sorted(missing)}, unknown={sorted(unknown)}")
+    for field in OPTIONAL_FIELDS:
+        config.setdefault(field, None)
+
+    if config["mode"] not in ("formal", "smoke"):
+        raise ValueError("mode must be 'formal' or 'smoke'")
+
+    schedule = config["schedule"]
+    if not isinstance(schedule, dict) or set(schedule) != SCHEDULE_FIELDS:
+        raise ValueError("schedule fields mismatch")
+
+    updates = schedule["updates"]
+    det = schedule["detection_updates"]
+    ramp = schedule["matching_ramp"]
+    warmup = schedule["lr_warmup"]
+    ratio_start = schedule["ratio_start"]
+    ratio_end = schedule["ratio_end"]
+    if not isinstance(updates, int) or updates <= 0:
+        raise ValueError("schedule.updates must be a positive integer")
+    if not isinstance(det, int) or not 0 <= det <= updates:
+        raise ValueError("schedule.detection_updates must lie in [0, updates]")
+    if det < updates and (not isinstance(ramp, int) or ramp <= 0 or det + ramp > updates):
+        raise ValueError("schedule.matching_ramp must fit within [detection_updates, updates]")
+    if not isinstance(warmup, int) or warmup < 2 or warmup > max(2, updates):
+        raise ValueError("schedule.lr_warmup must be an integer >= 2")
+    if not isinstance(ratio_start, int) or not isinstance(ratio_end, int) or not 0 <= ratio_start < ratio_end:
+        raise ValueError("schedule.ratio_start must be < schedule.ratio_end")
+    if not (0 < schedule["lr_min"] <= schedule["lr_peak"] and 0 < schedule["lr_initial"] <= schedule["lr_peak"]):
+        raise ValueError("learning rates must satisfy 0 < lr_initial, lr_min <= lr_peak")
+
+    for key in (
+        "batch_pairs",
+        "accumulation",
+        "log_interval",
+        "validation_interval",
+        "diagnostic_interval",
+        "checkpoint_interval",
+        "probe_interval",
+    ):
         if not isinstance(config[key], int) or config[key] <= 0:
-            raise ValueError(f'{key} must be a positive interval')
-    if config['mode'] == 'formal' and tuple(config[k] for k in ('log_interval', 'validation_interval', 'diagnostic_interval', 'checkpoint_interval', 'probe_interval')) != (20, 2000, 1000, 1000, 5000):
-        raise ValueError('formal recording intervals differ from the design')
+            raise ValueError(f"{key} must be a positive integer")
+    if config["gradient_clip"] <= 0 or config["weight_decay"] < 0:
+        raise ValueError("gradient_clip must be positive and weight_decay non-negative")
     return config

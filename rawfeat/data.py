@@ -15,7 +15,7 @@ import torch
 from torch.nn import functional as F
 
 from .noise import CanonELD
-from .sensor import BLACK_LEVEL, clean_gray, invisp_to_sensor_rgb, pack_student, sample_bayer
+from .sensor import BLACK_LEVEL, clean_gray, pack_student, sample_bayer, unprocess_to_sensor_rgb
 
 
 HEIGHT = 480
@@ -34,13 +34,16 @@ class PairRequest:
     ratio_a: float
     ratio_b: float
     clean: bool = False
+    rgb_gain: float = 1.0
 
 
-def image_paths(coco_root: str | Path, split: str) -> list[Path]:
-    directory = Path(coco_root) / split
+def image_paths(coco_root: str | Path, split: str | None = None) -> list[Path]:
+    root = Path(coco_root)
+    directory = root / split if split and (root / split).is_dir() else root
     paths = sorted(directory.glob("*.jpg"))
     if not paths:
-        raise FileNotFoundError(f"no COCO JPEG images in {directory}")
+        target = root / split if split else root
+        raise FileNotFoundError(f"no JPEG images in {target}")
     return paths
 
 
@@ -123,10 +126,9 @@ def valid_masks(homography: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class PairGenerator:
-    def __init__(self, invisp: torch.nn.Module, eld: CanonELD, device: torch.device):
+    def __init__(self, eld: CanonELD, device: torch.device):
         if device.type != "cuda":
             raise RuntimeError("Raw pair generation requires CUDA")
-        self.invisp = invisp
         self.eld = eld
         self.device = device
 
@@ -151,8 +153,8 @@ class PairGenerator:
         images = np.stack((appearance(base, request.appearance_a_seed), appearance(base, request.appearance_b_seed)))
         homography = geometry_matrix(request.geometry_seed, self.device)
         srgb = torch.from_numpy(images).to(self.device).permute(0, 3, 1, 2).contiguous().float() / 255
-        raw = self.invisp(srgb, rev=True)
-        return self._finish_base(srgb, invisp_to_sensor_rgb(raw), homography, crop, request.image)
+        sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=request.rgb_gain)
+        return self._finish_base(srgb, sensor, homography, crop, request.image)
 
     @torch.no_grad()
     def apply_noise(self, base: dict, request: PairRequest) -> dict:

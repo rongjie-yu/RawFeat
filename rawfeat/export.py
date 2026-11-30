@@ -9,10 +9,9 @@ from typing import Any, Callable
 
 import numpy as np
 import torch
-from thop import profile
 
+from .checkpoint import load_training_checkpoint
 from .features import extract_features, score_map
-from .identity import check_schema
 from .metrics import mutual_nearest
 from .model import RawFeatureExtractor, RepVGGBlock
 from .runtime import configure_fp32
@@ -618,8 +617,7 @@ def export_checkpoint(
         raise ValueError("deployment output must be different from the training checkpoint")
     if output_path.exists() and not overwrite:
         raise FileExistsError(f"deployment output already exists: {output_path}; pass --force to replace it")
-    source = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    check_schema(source)
+    source = load_training_checkpoint(checkpoint_path)
     if source["step"] <= source["config"]["schedule"]["detection_updates"]:
         raise ValueError("export requires a B/C checkpoint with an active trained descriptor")
     training = RawFeatureExtractor().eval()
@@ -634,7 +632,7 @@ def export_checkpoint(
         "source_checkpoint": str(checkpoint_path),
         "source_checkpoint_sha256": file_digest(checkpoint_path),
         "source_step": int(source["step"]),
-        "source_schema": source["schema"],
+        "source_schema": source.get("format") or source.get("schema", "unknown"),
         "code_identity": code_identity,
         "code_identity_sha256": code_identity["sha256"],
         "protocol": protocol["protocol"],
@@ -689,6 +687,7 @@ def export_checkpoint(
             reload_check["max_abs"][name] = float(delta.max().item())
             torch.testing.assert_close(after[name], restored_output[name], atol=0, rtol=0)
     one = packed[:1] if sample["available"] else torch.randn(1, 4, 240, 320, device=device)
+    from thop import profile
     macs, parameters = profile(restored, inputs=(one,), verbose=False)
     timings, allocated, reserved = _run_timed(
         device, lambda: restored(one), warmup=warmup, repeats=benchmark_repeats, cuda_events=True

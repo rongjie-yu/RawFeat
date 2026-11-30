@@ -2,13 +2,12 @@ mode: formal
 device: cuda:0
 seed: 42
 coco_root: /homes/rongjie/datasets/coco
-invisp_repo: third_party/Invertible-ISP
 superpoint_repo: third_party/SuperPointPretrainedNetwork
 eld_calibration: third_party/ELD/camera_params/release/CanonEOS5D4_params.npy
 validation_manifest: manifests/coco_val2017_seed2027.json
-validation_cache: outputs/checks/detection_followup_20261002/validation_cache_rngsplit
-baseline_summary: outputs/checks/detection_followup_20261002/baseline_rngsplit/summary.json
-output: outputs/formal_staged_100k_20261002
+validation_cache: outputs/validation_cache_unprocessing
+baseline_summary: outputs/baseline_unprocessing/summary.json
+output: outputs/formal_unprocessing_100k
 batch_pairs: 4
 accumulation: 4
 weight_decay: 0.0001

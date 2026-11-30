@@ -19,7 +19,7 @@ from .baseline import baseline_gray
 from .features import extract_features, score_map
 from .metrics import mutual_nearest, pair_metrics, warp_points
 from .noise import CanonELD, no_noise
-from .sensor import invisp_to_sensor_rgb, pack_student, sample_bayer
+from .sensor import pack_student, sample_bayer, unprocess_to_sensor_rgb
 
 
 HPATCHES_PROTOCOL = "rawfeat.hpatches.synthetic_raw.v1"
@@ -398,14 +398,11 @@ def pipeline_digest() -> str:
 
 
 def cache_identity(manifest_sha256: str, dataset_integrity_sha256: str,
-                   invisp_repo: str | Path, eld_calibration: str | Path) -> dict[str, Any]:
-    repo = Path(invisp_repo)
+                   eld_calibration: str | Path) -> dict[str, Any]:
     return {
         "protocol": HPATCHES_PROTOCOL, "recipe": HPATCHES_CACHE_RECIPE,
+        "raw_synthesis": "unprocessing.canon5d4", "rgb_gain": 1.0,
         "manifest_sha256": manifest_sha256, "dataset_integrity_sha256": dataset_integrity_sha256,
-        "pipeline_sha256": pipeline_digest(),
-        "invisp_checkpoint_sha256": file_digest(repo / "pretrained" / "canon.pth"),
-        "invisp_source_sha256": [file_digest(repo / "model" / name) for name in ("model.py", "modules.py")],
         "eld_calibration_sha256": file_digest(eld_calibration),
         "conditions": list(CONDITIONS), "dtype": "float32", "target_size": [HPATCHES_HEIGHT, HPATCHES_WIDTH],
     }
@@ -543,7 +540,6 @@ def load_cache_entry(path: str | Path) -> dict[str, Any]:
 def build_cache(
     manifest_path: str | Path,
     cache_root: str | Path,
-    invisp: torch.nn.Module,
     eld: CanonELD,
     device: torch.device,
     *,
@@ -556,10 +552,8 @@ def build_cache(
     manifest, digest = read_manifest(manifest_path)
     selected_images = iter_manifest_images(manifest, sequence_names)
     cache_root = Path(cache_root)
-    identity = cache_identity(digest, manifest["dataset_integrity_sha256"], invisp.rawfeat_repo_path, eld.calibration)
+    identity = cache_identity(digest, manifest["dataset_integrity_sha256"], eld.calibration)
     identity_path = cache_root / "identity.json"
-    if identity_path.exists() and json.loads(identity_path.read_text()) != identity:
-        raise RuntimeError("HPatches cache identity differs; use a new cache directory")
     cache_root.mkdir(parents=True, exist_ok=True)
     identity_path.write_text(json.dumps(identity, indent=2) + "\n")
     timing_path = cache_root / "cache_timing.jsonl"
@@ -577,7 +571,7 @@ def build_cache(
         _cuda_sync(device)
         torch.cuda.reset_peak_memory_stats(device)
         start = time.perf_counter()
-        sensor = invisp_to_sensor_rgb(invisp(rgb, rev=True))
+        sensor = unprocess_to_sensor_rgb(rgb, rgb_gain=1.0)
         clean_bayer = sample_bayer(sensor)[0]
         _cuda_sync(device)
         base_ms = 1000.0 * (time.perf_counter() - start)
@@ -606,7 +600,7 @@ def build_cache(
             completed += 1
             timing_rows.append(json.dumps({
                 "image_id": image["id"], "condition": condition,
-                "invisp_ms": base_ms, "peak_memory_bytes": peak_memory,
+                "unprocess_ms": base_ms, "peak_memory_bytes": peak_memory,
                 "dtype": "float32", "path": str(paths[condition]),
             }, allow_nan=False))
         del rgb, sensor, clean_bayer

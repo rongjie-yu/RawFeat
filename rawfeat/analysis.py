@@ -9,7 +9,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 
-from .identity import write_json
+from .checkpoint import write_json
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -114,8 +114,9 @@ def analyze_run(run: str | Path) -> dict:
               'best_checkpoints': {name: str((run/name).resolve()) if (run/name).exists() else None for name in ('best_det.pt', 'best_geometry.pt', 'latest.pt')},
               'notes': 'Estimate scales smoke update time only. Shared GPU load, longer convergence, full256 validation, gradient probes, disk/plot costs add uncertainty. Raw and mean20 curves are separate.'}
     write_json(output/'summary.json', report)
+    run_manifest = json.loads((run / 'run_manifest.json').read_text()) if (run / 'run_manifest.json').exists() else {}
     lines = [f'# RawFeat staged run: {rows[-1]["step"]}/{config["schedule"]["updates"]}',
-             f'Identity: `{json.loads((run/"run_manifest.json").read_text())["identity_sha256"]}`',
+             f'Started: `{run_manifest.get("started_utc", "unknown")}`',
              '', 'Raw data: scalars.jsonl, diagnostics/step_*/per_view.jsonl and per_pair.jsonl, validation/step_*/per_pair.jsonl.',
              'A has no matching/geometry loss; missing values remain null. Best selection requires the full256 protocol, with geometry selected only in C.',
              '', '|Phase|Updates|Mean seconds/update|First total|Last total|', '|---|---:|---:|---:|---:|']
