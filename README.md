@@ -242,6 +242,22 @@ $$
 
 融合部署版 [deployment_step_076000.pt](weights/v2/deployment_step_076000.pt)（11/11 RepVGG 融合、无 gray 分支、595,105 参数、4.03G MACs）在 RTX 5090 单图 `[1,4,240,320]` 网络前向均值 **1.086 ms**（921 images/s），同期已导出并通过 ONNX Runtime 数值核验的 [deployment_step_076000.onnx](weights/v2/deployment_step_076000.onnx)。
 
+#### v2 HPatches 合成 Raw 评估结果（Unprocessing + ELD，116 序列 / 580 对 / 单图推理）
+
+使用融合部署权重 [deployment_step_076000.pt](weights/v2/deployment_step_076000.pt)，完整结果归档于 [docs/results/hpatches_v2](docs/results/hpatches_v2/report.md)：
+
+| 条件 | RawFeat v2 (`step 76k`) | MeanAD+SuperPoint | RawFeat−SuperPoint |
+|---|---:|---:|---:|
+| clean | 64.4114% | 66.5973% | −2.1859 pp |
+| ratio1 | 63.0608% | 63.6003% | −0.5395 pp |
+| ratio4 | 60.2871% | 60.7155% | −0.4284 pp |
+| ratio16 | 53.2256% | 51.5094% | +1.7162 pp |
+| ratio64 | 38.9280% | 34.9787% | +3.9493 pp |
+| ratio100 | 33.1728% | 27.8124% | +5.3604 pp |
+| **五档含噪平均** | **49.7349%** | **47.7233%** | **+2.0116 pp** |
+
+按序列做 10000 次 cluster bootstrap：全部序列差值 95% 区间为 **[+0.66, +3.36] pp**（68 胜 / 48 负）；illumination 为 **+2.87 pp** `[+1.05, +4.79]`，viewpoint 为 **+1.18 pp** `[−0.79, +3.20]`。单图前向耗时 **0.970 ms**（SuperPoint 4.601 ms），端到端中位耗时 **4.125 ms**（SuperPoint 33.935 ms），峰值显存 **29.5 MiB**（SuperPoint 160.4 MiB）。
+
 ### 6.1 v1 HPatches 合成 Raw 评估结果（历史 InvISP 协议，H-AUC@5）
 
 以下历史结果由 v1 权重 [step 96000](weights/v1/checkpoint_step_096000.pt) 在 InvISP+ELD 合成 Raw HPatches（116 序列 / 580 对 / 单图推理）上完整运行得到，结果快照在 [docs/results/hpatches_v1](docs/results/hpatches_v1/)。
@@ -438,6 +454,7 @@ outputs/hpatches_synthetic_raw_v1/full_step096000/report/report.md
 | `configs/formal.yaml` | 100000 更新正式训练配置 |
 | `weights/v2/` | **v2**（Unprocessing）训练权重、融合部署 `.pt`/`.onnx` 和 SHA256 清单 |
 | `docs/results/v2/` | v2 正式 100k 训练曲线、配置、导出报告与 COCO 验证快照 |
+| `docs/results/hpatches_v2/` | v2 HPatches（Unprocessing）全量评估报告与延迟统计 |
 | `weights/v1/` | v1（InvISP）训练 checkpoint 和 SHA256 清单 |
 | `docs/results/hpatches_v1/` | v1 HPatches 完整评估摘要、延迟和典型可视化 |
 | `docs/asset_provenance.md` | 官方资产、版本和数值域约定 |
