@@ -1,0 +1,117 @@
+{
+  "format": "rawfeat.deployment.v1",
+  "deployment_path": "/homes/rongjie/projects/RawFeat/outputs/deployment/v2/step076000/deployment.pt",
+  "metadata": {
+    "format": "rawfeat.deployment.v1",
+    "source_checkpoint": "/homes/rongjie/projects/RawFeat/weights/v2/checkpoint_step_076000.pt",
+    "source_checkpoint_sha256": "0b615a99fea2ac7b4b30106258b0d01bc7390f9346ec2a0f54fefb1c6f9b2989",
+    "source_step": 76000,
+    "source_schema": "rawfeat.checkpoint.v2",
+    "code_identity": {
+      "files": {
+        "rawfeat/model.py": "6a8d89734ec143e89e3cc292821a741cd7bc56c4686d35a0ba05b4caf7cb28a6",
+        "rawfeat/export.py": "644ef52d40dd1682ea9a4b8093a06d7a27983f4b005f8fdf275f041564e6a6a2",
+        "rawfeat/features.py": "386f118c3848c331ad67d05f2eddc1de04dc6bbca6562d78b60e2c7e47327abf",
+        "rawfeat/inference.py": "7462e0d9ab13f50d6b3b79b65f1bd589356470c3184567e67bd66865bfac82c3",
+        "rawfeat/hpatches.py": "803762ac0cb86c4e0e13e91db18f22924b11011915ed10cecbd87ba1f236856f"
+      },
+      "sha256": "5a01c614e55bab1b498a80394614e5ef26dae2d6e74b8398b9ad799408c30ecf"
+    },
+    "code_identity_sha256": "5a01c614e55bab1b498a80394614e5ef26dae2d6e74b8398b9ad799408c30ecf",
+    "protocol": "rawfeat.coco.fixed.v2",
+    "manifest_path": "/homes/rongjie/projects/RawFeat/manifests/coco_val2017_seed2027.json",
+    "manifest_sha256": "d8248fb8ee148609e3d7898dab5044745c27c1d0cd7f4fc9d396494bcab0be0b",
+    "cache_identity_sha256": null,
+    "fused": true,
+    "gray_removed": true,
+    "auxiliary": false,
+    "gray_computed": false,
+    "repvgg_block_count": 11,
+    "fused_repvgg_block_count": 11,
+    "outputs": [
+      "logits",
+      "descriptors"
+    ],
+    "precision": "FP32"
+  },
+  "structure": {
+    "repvgg_block_count": 11,
+    "expected_repvgg_block_count": 11,
+    "fused_block_count": 11,
+    "fused_block_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "branch_block_indices": [],
+    "gray_modules": [],
+    "auxiliary": false,
+    "outputs": [
+      "logits",
+      "descriptors"
+    ],
+    "is_deployed": true
+  },
+  "sample_check": {
+    "available": true,
+    "image_position": 0,
+    "condition": "clean",
+    "input_shape": [
+      1,
+      4,
+      240,
+      320
+    ],
+    "dense_output_difference": {
+      "logits": {
+        "max_abs": 3.528594970703125e-05,
+        "mean_abs": 4.804946911463048e-06
+      },
+      "descriptors": {
+        "max_abs": 2.637505531311035e-06,
+        "mean_abs": 1.9712140897354402e-07
+      }
+    }
+  },
+  "reload_check": {
+    "exact": true,
+    "max_abs": {
+      "logits": 0.0,
+      "descriptors": 0.0
+    }
+  },
+  "parameter_count": 595105,
+  "macs_batch1": 4033536000,
+  "network_forward": {
+    "stage": "network_forward",
+    "condition": "sample",
+    "batch_size": 1,
+    "warmup": 20,
+    "repeats": 100,
+    "mean_ms": 1.0858345544338226,
+    "median_ms": 1.080735981464386,
+    "p10_ms": 1.0734367609024047,
+    "p90_ms": 1.0964927554130555,
+    "std_ms": 0.027166021858142927,
+    "images_per_second": 920.9506143607867,
+    "peak_allocated_bytes": 49378816,
+    "peak_reserved_bytes": 90177536,
+    "device": "NVIDIA GeForce RTX 5090",
+    "input_shape": [
+      1,
+      4,
+      240,
+      320
+    ]
+  },
+  "source_checkpoint_sha256": "0b615a99fea2ac7b4b30106258b0d01bc7390f9346ec2a0f54fefb1c6f9b2989",
+  "source_step": 76000
+}

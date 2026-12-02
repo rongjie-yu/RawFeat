@@ -4,7 +4,9 @@ RawFeat 以低照度相机的四通道 Bayer Raw 数据为输入，同时输出�
 
 训练阶段使用冻结的官方 SuperPoint 作为教师，蒸馏其关键点检测分布；同时利用几何对应训练描述子，并增加灰度恢复分支，引导共享骨干学习部分降噪能力。部署时融合 RepVGG 多分支并删除灰度分支，因此推理阶段只保留检测和描述子两条路径。
 
-当前版本是 **v1**。首版正式训练使用 100000 次更新，首选权重为 [step 96000](weights/v1/checkpoint_step_096000.pt)。在固定 COCO Raw 验证协议上，RawFeat 的五档含噪 H-AUC@5 为 **68.0846%**，MeanAD+SuperPoint 为 **65.6030%**。完整训练曲线、逐对结果和训练身份见 [v1 权重说明](weights/v1/README.md) 与 [训练分析](docs/formal_training_analysis_20261007.md)。
+当前版本是 **v2**（Unprocessing 版）。v2 用 Brooks Unprocessing（Canon EOS 5D4 D65 CCM + 固定白平衡）替换了 v1 的 InvISP，并优化了在线数据管线与断点续训（100000 步总耗时约 24 小时，相比 v1 的 106 小时提速 4.4×），首选权重为 [step 76000](weights/v2/checkpoint_step_076000.pt)（附融合无 gray 部署版 [deployment_step_076000.pt](weights/v2/deployment_step_076000.pt) 与 [deployment_step_076000.onnx](weights/v2/deployment_step_076000.onnx)）。在固定 COCO Unprocessing Raw 验证协议（256 源 / 1536 对）上，RawFeat v2 的五档含噪 H-AUC@5 为 **68.8401%**，MeanAD+SuperPoint 为 **65.0769%**（**+3.7632 pp**，全 6 档均超越对照）。详见 [v2 权重说明](weights/v2/README.md) 与 [v2 结果快照](docs/results/v2/)。
+
+历史版本 **v1**（InvISP 版）首选权重为 [step 96000](weights/v1/checkpoint_step_096000.pt)，COCO 五档含噪 H-AUC@5 为 **68.0846%** vs MeanAD+SuperPoint **65.6030%**（+2.4816 pp），详见 [v1 权重说明](weights/v1/README.md) 与 [v1 训练分析](docs/formal_training_analysis_20261007.md)。
 
 ## 0. 项目做什么
 
@@ -24,7 +26,7 @@ RawFeat 以低照度相机的四通道 Bayer Raw 数据为输入，同时输出�
 
 1. 对同一个 crop 独立调用两次外观增强，得到视角 A 和视角 B。增强函数会从亮度、对比度、Gamma、饱和度、阴影、Gaussian/Motion blur 等候选中独立抽样；这些变换不会在每次采样中全部串联应用。
 2. 采样一个随机仿射加轻微透视的单应矩阵 `H`，并检查两侧有效区域覆盖率至少为 50%。视角 A 使用 identity，视角 B 使用 `H`。
-3. 将两个外观视角一起送入冻结的 Canon InvISP，得到连续的三通道 sensor RGB。`H` 在这一步已经生成，但还没有作用到马赛克数据。
+3. 将两个外观视角通过纯 PyTorch **Brooks Unprocessing（CVPR 2019）** 管线（`inverse_smoothstep → gamma 2.2 → Canon EOS 5D4 D65 CCM → safe_invert_gains`）转换为连续的三通道线性 sensor RGB（训练期视角 A/B 共享随机 `rgb_gain`，验证固定 `rgb_gain=1.0`）。`H` 在这一步已经生成，但还没有作用到马赛克数据。
 4. 在 `_finish_base` 中把 `H` 应用于视角 B 的连续 sRGB 和连续 sensor RGB；视角 A 保持不变。因此，几何变换作用于连续 sensor RGB，且发生在 Bayer 采样之前，不会直接作用于已经采样的马赛克数据。
 5. 对变换后的 sensor RGB 采样 RGGB Bayer，得到两张干净 Bayer 图；再对两侧独立采样 ELD 噪声，最后减黑电平、按白电平归一化、应用固定白平衡，按 `[R,G1,G2,B]` 打包成两份 4×240×320 输入。
 
@@ -222,11 +224,27 @@ $$
 
 `K` 是评估图像对的数量，`e_k` 是第 `k` 对图像四个角点的平均投影误差，`T` 是误差阈值（例如 1、3、5 像素）。每对图像的贡献被限制在 0 到 1：误差为 0 时贡献为 1，误差达到或超过 `T` 时贡献为 0。因此 H-AUC@5 越高表示几何估计越准；它不是关键点检测召回率，也不是“5 像素以内的样本比例”。报告同时给出 `success≤5`、匹配精度、重复性、检测点数和失败数，避免只看一个分数。
 
-## 6. v1 评估结果
+## 6. v2 与 v1 评估结果
 
-以下结果由当前 `RawFeat/SuperPoint` 评估代码重新完整运行得到：116 个序列、580 对、6 个条件、两种方法均为单图推理。使用权重 [step 96000](weights/v1/checkpoint_step_096000.pt) 导出的部署模型；固定 manifest、cache 和完整结果快照在 [docs/results/hpatches_v1](docs/results/hpatches_v1/)。
+### 6.0 v2 COCO 固定 Raw 验证结果（Unprocessing + ELD，256 源 / 1536 对）
 
-### 6.1 H-AUC@5
+使用 v2 首选权重 [step 76000](weights/v2/checkpoint_step_076000.pt)（协议 `rawfeat.coco.unprocessing.v1`，结果归档于 [docs/results/v2](docs/results/v2/)）：
+
+| 条件 | RawFeat v2 (`step 76k`) | MeanAD+SuperPoint | RawFeat−SuperPoint |
+|---|---:|---:|---:|
+| clean | 88.6224% | 87.2506% | +1.3718 pp |
+| ratio1 | 85.6915% | 84.1819% | +1.5096 pp |
+| ratio4 | 81.4488% | 79.1559% | +2.2929 pp |
+| ratio16 | 71.7755% | 68.4034% | +3.3721 pp |
+| ratio64 | 55.7478% | 50.4410% | +5.3068 pp |
+| ratio100 | 49.5369% | 43.2022% | +6.3347 pp |
+| **五档含噪平均** | **68.8401%** | **65.0769%** | **+3.7632 pp** |
+
+融合部署版 [deployment_step_076000.pt](weights/v2/deployment_step_076000.pt)（11/11 RepVGG 融合、无 gray 分支、595,105 参数、4.03G MACs）在 RTX 5090 单图 `[1,4,240,320]` 网络前向均值 **1.086 ms**（921 images/s），同期已导出并通过 ONNX Runtime 数值核验的 [deployment_step_076000.onnx](weights/v2/deployment_step_076000.onnx)。
+
+### 6.1 v1 HPatches 合成 Raw 评估结果（历史 InvISP 协议，H-AUC@5）
+
+以下历史结果由 v1 权重 [step 96000](weights/v1/checkpoint_step_096000.pt) 在 InvISP+ELD 合成 Raw HPatches（116 序列 / 580 对 / 单图推理）上完整运行得到，结果快照在 [docs/results/hpatches_v1](docs/results/hpatches_v1/)。
 
 | 条件 | RawFeat | SuperPoint | RawFeat−SuperPoint |
 |---|---:|---:|---:|
@@ -288,7 +306,7 @@ nvidia-smi
 bash scripts/fetch_assets.sh
 ```
 
-脚本固定 InvISP、SuperPoint 和 ELD 的仓库提交，并校验三个关键文件的 SHA256。COCO train2017/val2017 需要放在配置中的 `coco_root` 下；HPatches 完整图像序列需要放在：
+脚本固定 SuperPoint 和 ELD 的仓库提交，并校验关键文件的 SHA256。COCO train2017/val2017 需要放在配置中的 `coco_root` 下；HPatches 完整图像序列需要放在：
 
 ```text
 /homes/rongjie/datasets/hpatches-sequences-release
@@ -325,27 +343,25 @@ CUDA_VISIBLE_DEVICES=3 python -m rawfeat.cli train \
 
 smoke 的目的是检查数据、梯度、checkpoint 和恢复，不代表正式训练质量。
 
-### 8.2 启动 v1 正式训练
+### 8.2 启动正式训练与断点续训
 
 正式配置从随机初始化开始，不能把 smoke 或历史短训权重当作正式初始化：
 
 ```bash
-CUDA_VISIBLE_DEVICES=3 python -m rawfeat.cli preflight --config configs/formal.yaml
-CUDA_VISIBLE_DEVICES=3 python -m rawfeat.cli train \
+CUDA_VISIBLE_DEVICES=0 python -m rawfeat.cli preflight --config configs/formal.yaml
+CUDA_VISIBLE_DEVICES=0 python -m rawfeat.cli train \
   --config configs/formal.yaml \
-  --output outputs/formal_staged_100k
+  --output outputs/formal_unprocessing_100k
 ```
 
-训练期间会在输出目录写入 `scalars.jsonl`、TensorBoard、诊断、阶段边界和 checkpoint。恢复时使用原目录和绝对 checkpoint：
+训练期间会在输出目录写入 `scalars.jsonl`、TensorBoard、诊断、阶段边界和 `rawfeat.checkpoint.v2` 格式 checkpoint；收到 `SIGINT`/`SIGTERM` 时会在当前步结束后原子保存并优雅退出。续训支持直接 `--resume auto`（自动定位 `<output>/latest.pt`），并允许更换 GPU 卡号与路径：
 
 ```bash
-CUDA_VISIBLE_DEVICES=3 python -m rawfeat.cli train \
+CUDA_VISIBLE_DEVICES=0 python -m rawfeat.cli train \
   --config configs/formal.yaml \
-  --resume outputs/formal_staged_100k/latest.pt \
-  --output outputs/formal_staged_100k
+  --resume auto \
+  --output outputs/formal_unprocessing_100k
 ```
-
-只有在同型号 GPU、只改变可见 GPU 映射时，才使用 `--allow-gpu-change`；其他配置、数据、资产、依赖和代码变化都会被恢复身份检查拒绝。完整训练不会由评估命令自动触发。
 
 ## 9. 部署与评估步骤
 
@@ -380,10 +396,9 @@ python scripts/export_onnx.py \
 完整 cache 约 4.8GB，按单图保存六档 FP32 Bayer 数据。只需生成一次：
 
 ```bash
-CUDA_VISIBLE_DEVICES=3 python -m rawfeat.cli hpatches-cache \
+CUDA_VISIBLE_DEVICES=0 python -m rawfeat.cli hpatches-cache \
   --manifest manifests/hpatches_synthetic_raw_v1.json \
-  --cache outputs/hpatches_synthetic_raw_v1/cache_full \
-  --invisp-repo third_party/Invertible-ISP \
+  --cache outputs/hpatches_synthetic_raw_v2/cache_full \
   --eld-calibration third_party/ELD/camera_params/release/CanonEOS5D4_params.npy \
   --device cuda:0
 ```
@@ -421,6 +436,8 @@ outputs/hpatches_synthetic_raw_v1/full_step096000/report/report.md
 | `rawfeat/data.py` / `rawfeat/noise.py` / `rawfeat/sensor.py` | COCO 合成 Raw、ELD 噪声和数值域转换 |
 | `rawfeat/hpatches.py` / `rawfeat/hpatches_report.py` | HPatches cache、单图评估和自动报告 |
 | `configs/formal.yaml` | 100000 更新正式训练配置 |
-| `weights/v1/` | v1 训练 checkpoint 和 SHA256 清单 |
-| `docs/results/hpatches_v1/` | 本 README 对应的完整评估摘要、延迟和典型可视化 |
+| `weights/v2/` | **v2**（Unprocessing）训练权重、融合部署 `.pt`/`.onnx` 和 SHA256 清单 |
+| `docs/results/v2/` | v2 正式 100k 训练曲线、配置、导出报告与 COCO 验证快照 |
+| `weights/v1/` | v1（InvISP）训练 checkpoint 和 SHA256 清单 |
+| `docs/results/hpatches_v1/` | v1 HPatches 完整评估摘要、延迟和典型可视化 |
 | `docs/asset_provenance.md` | 官方资产、版本和数值域约定 |

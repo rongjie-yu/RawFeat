@@ -1,0 +1,110 @@
+{
+  "format": "rawfeat.onnx.v1",
+  "source_checkpoint": "/homes/rongjie/projects/RawFeat/weights/v2/checkpoint_step_076000.pt",
+  "source_checkpoint_sha256": "0b615a99fea2ac7b4b30106258b0d01bc7390f9346ec2a0f54fefb1c6f9b2989",
+  "source_kind": "training",
+  "source_step": 76000,
+  "structure": {
+    "repvgg_block_count": 11,
+    "expected_repvgg_block_count": 11,
+    "fused_block_count": 11,
+    "fused_block_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "branch_block_indices": [],
+    "gray_modules": [],
+    "auxiliary": false,
+    "outputs": [
+      "logits",
+      "descriptors"
+    ],
+    "is_deployed": true
+  },
+  "onnx_path": "/homes/rongjie/projects/RawFeat/outputs/deployment/v2/step076000/deployment.onnx",
+  "onnx_sha256": "eb86d966b92d65494d537636aa0e65df0cefdecf12d4a5492068565ea2f025d5",
+  "opset": 17,
+  "precision": "FP32",
+  "fused": true,
+  "gray_removed": true,
+  "auxiliary": false,
+  "inputs": [
+    {
+      "name": "packed",
+      "shape": [
+        1,
+        4,
+        240,
+        320
+      ],
+      "layout": "NCHW",
+      "spatial_unit": "packed Bayer"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "logits",
+      "channels": 65,
+      "spatial_scale": "packed / 4"
+    },
+    {
+      "name": "descriptors",
+      "channels": 128,
+      "spatial_scale": "packed / 4"
+    }
+  ],
+  "dynamic_axes": {
+    "packed": {
+      "0": "batch",
+      "2": "packed_height",
+      "3": "packed_width"
+    },
+    "logits": {
+      "0": "batch",
+      "2": "grid_height",
+      "3": "grid_width"
+    },
+    "descriptors": {
+      "0": "batch",
+      "2": "grid_height",
+      "3": "grid_width"
+    }
+  },
+  "validation": {
+    "graph": {
+      "checked": true,
+      "node_count": 30,
+      "input_names": [
+        "packed"
+      ],
+      "output_names": [
+        "logits",
+        "descriptors"
+      ]
+    },
+    "runtime": {
+      "checked": true,
+      "available": true,
+      "providers": [
+        "CPUExecutionProvider"
+      ],
+      "max_abs": {
+        "logits": 4.76837158203125e-06,
+        "descriptors": 5.401670932769775e-07
+      },
+      "mean_abs": {
+        "logits": 4.4953287670068676e-07,
+        "descriptors": 7.358840292681634e-08
+      }
+    }
+  }
+}
