@@ -169,8 +169,13 @@ def load_checkpoint(
     optimizer.load_state_dict(state["optimizer"])
 
     detection_updates = config["schedule"]["detection_updates"]
+    descriptor_warmup = config["schedule"].get("descriptor_warmup", 0)
     for name, parameter in model.named_parameters():
-        expected = max(0, step - detection_updates) if name.startswith("descriptor.") else step
+        if name.startswith("descriptor."):
+            expected = max(0, step - detection_updates)
+        else:
+            frozen_steps = max(0, min(step, detection_updates + descriptor_warmup) - detection_updates)
+            expected = step - frozen_steps
         actual = int(optimizer.state[parameter]["step"]) if optimizer.state[parameter] else 0
         if actual != expected:
             raise RuntimeError(f"per-parameter Adam step mismatch for {name}: {actual} != {expected}")

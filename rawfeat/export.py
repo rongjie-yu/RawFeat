@@ -408,7 +408,7 @@ def _pair_pipeline(pair: dict[str, Any]) -> None:
         cv2.findHomography(
             points_a,
             points_b,
-            cv2.RANSAC,
+            cv2.USAC_MAGSAC,
             ransacReprojThreshold=3.0,
             maxIters=10000,
             confidence=0.999,

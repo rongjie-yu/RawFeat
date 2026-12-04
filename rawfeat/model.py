@@ -10,7 +10,14 @@ from torch.nn import functional as F
 
 
 class RepVGGBlock(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, stride: int = 1, deploy: bool = False):
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        stride: int = 1,
+        deploy: bool = False,
+        bn_momentum: float = 0.1,
+    ):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
@@ -21,14 +28,14 @@ class RepVGGBlock(nn.Module):
         else:
             self.conv3 = nn.Sequential(
                 nn.Conv2d(in_channels, out_channels, 3, stride, 1, bias=False),
-                nn.BatchNorm2d(out_channels, eps=1e-5, momentum=0.1),
+                nn.BatchNorm2d(out_channels, eps=1e-5, momentum=bn_momentum),
             )
             self.conv1 = nn.Sequential(
                 nn.Conv2d(in_channels, out_channels, 1, stride, 0, bias=False),
-                nn.BatchNorm2d(out_channels, eps=1e-5, momentum=0.1),
+                nn.BatchNorm2d(out_channels, eps=1e-5, momentum=bn_momentum),
             )
             self.identity = (
-                nn.BatchNorm2d(in_channels, eps=1e-5, momentum=0.1)
+                nn.BatchNorm2d(in_channels, eps=1e-5, momentum=bn_momentum)
                 if in_channels == out_channels and stride == 1 else None
             )
 
@@ -75,19 +82,25 @@ class RepVGGBlock(nn.Module):
 class RawFeatureExtractor(nn.Module):
     """Input [N,4,H/2,W/2]; outputs detector and descriptor grids at H/8."""
 
-    def __init__(self, auxiliary: bool = True, deploy: bool = False):
+    def __init__(self, auxiliary: bool = True, deploy: bool = False, bn_momentum: float = 0.1):
         super().__init__()
-        self.stage1 = nn.Sequential(RepVGGBlock(4, 24, deploy=deploy), RepVGGBlock(24, 24, deploy=deploy))
+        self.stage1 = nn.Sequential(
+            RepVGGBlock(4, 24, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(24, 24, deploy=deploy, bn_momentum=bn_momentum),
+        )
         self.stage2 = nn.Sequential(
-            RepVGGBlock(24, 48, 2, deploy), RepVGGBlock(48, 48, deploy=deploy),
-            RepVGGBlock(48, 48, deploy=deploy),
+            RepVGGBlock(24, 48, 2, deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(48, 48, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(48, 48, deploy=deploy, bn_momentum=bn_momentum),
         )
         self.stage3 = nn.Sequential(
-            RepVGGBlock(48, 96, 2, deploy), RepVGGBlock(96, 96, deploy=deploy),
-            RepVGGBlock(96, 96, deploy=deploy), RepVGGBlock(96, 96, deploy=deploy),
+            RepVGGBlock(48, 96, 2, deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
         )
-        self.detector = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy), nn.Conv2d(128, 65, 1))
-        self.descriptor = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy), nn.Conv2d(128, 128, 1))
+        self.detector = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum), nn.Conv2d(128, 65, 1))
+        self.descriptor = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum), nn.Conv2d(128, 128, 1))
         self.auxiliary = auxiliary
         if auxiliary:
             self.gray_reduce = nn.Conv2d(48, 24, 1)

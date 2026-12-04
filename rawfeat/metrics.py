@@ -61,7 +61,7 @@ def pair_metrics(
     if len(matched_a) >= 4:
         cv2.setRNGSeed(ransac_seed)
         estimated, _ = cv2.findHomography(
-            matched_a, matched_b, cv2.RANSAC, ransacReprojThreshold=reprojection_threshold,
+            matched_a, matched_b, cv2.USAC_MAGSAC, ransacReprojThreshold=reprojection_threshold,
             maxIters=10000, confidence=0.999,
         )
     height, width = valid_a.shape

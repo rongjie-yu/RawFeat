@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import torch
 from torch.nn import functional as F
 
@@ -54,6 +55,43 @@ def gray_loss(
     return per_view.reshape(-1, 2).mean(dim=1).mean()
 
 
+def gray_loss_v3(
+    predicted: torch.Tensor,
+    target: torch.Tensor,
+    valid_pixels: torch.Tensor,
+    ratios: list[float] | torch.Tensor | None = None,
+    *,
+    grad_weight: float = 2.0,
+    min_ratio_weight: float = 0.2,
+    epsilon_weight: float = 0.01,
+    epsilon_charb: float = 1e-3,
+    check_valid: bool = True,
+) -> torch.Tensor:
+    """Dark-weighted Charbonnier + first-order edge gradient L1, modulated by noise ratio."""
+    weights = valid_pixels.to(target.dtype) / (target + epsilon_weight)
+    weight_sum = weights.sum(dim=(-2, -1, -3))
+    if check_valid and not torch.all(weight_sum > 0):
+        raise ValueError("each view must contain valid grayscale pixels")
+    charb = torch.sqrt((predicted - target).square() + epsilon_charb * epsilon_charb)
+    l_pix = (weights * charb).sum(dim=(-2, -1, -3)) / weight_sum.clamp_min(1e-6)
+
+    grad_terms = []
+    for dim in (-1, -2):
+        vm = valid_pixels.narrow(dim, 0, valid_pixels.shape[dim] - 1) & valid_pixels.narrow(dim, 1, valid_pixels.shape[dim] - 1)
+        mid_t = 0.5 * (target.narrow(dim, 0, target.shape[dim] - 1) + target.narrow(dim, 1, target.shape[dim] - 1))
+        wt = vm.to(target.dtype) / (mid_t + epsilon_weight)
+        diff_err = torch.sqrt((predicted.diff(dim=dim) - target.diff(dim=dim)).square() + epsilon_charb * epsilon_charb)
+        grad_terms.append((wt * diff_err).sum(dim=(-2, -1, -3)) / wt.sum(dim=(-2, -1, -3)).clamp_min(1e-6))
+    l_grad = 0.5 * (grad_terms[0] + grad_terms[1])
+
+    per_view = l_pix + grad_weight * l_grad
+    if ratios is not None:
+        r_t = torch.as_tensor(ratios, device=predicted.device, dtype=predicted.dtype).clamp_min(1.0)
+        rw = min_ratio_weight + (1.0 - min_ratio_weight) * (torch.log(r_t) / math.log(100.0)).clamp(0.0, 1.0)
+        per_view = per_view * rw
+    return per_view.reshape(-1, 2).mean(dim=1).mean()
+
+
 def matching_loss(
     descriptor_a: torch.Tensor,
     descriptor_b: torch.Tensor,
@@ -77,12 +115,25 @@ def pair_losses(
     student: dict[str, torch.Tensor], teacher_logits: torch.Tensor, valid_cells: torch.Tensor,
     clean_gray: torch.Tensor, valid_pixels: torch.Tensor,
     correspondences: list[tuple[torch.Tensor, torch.Tensor]] | None, matching_weight: float,
-    *, check_valid: bool = True,
+    *,
+    gray_weight: float = 10.0,
+    gray_loss_type: str = "v2",
+    ratios: list[float] | torch.Tensor | None = None,
+    gray_grad_weight: float = 2.0,
+    gray_min_ratio_weight: float = 0.2,
+    backbone_frozen: bool = False,
+    check_valid: bool = True,
 ) -> dict[str, torch.Tensor | None]:
     terms = detection_terms(student['logits'], teacher_logits, valid_cells, check_valid=check_valid)
     occupancy, position = terms['occupancy'].mean(), terms['position_mass'].mean()
     detector = occupancy + position
-    grayscale = gray_loss(student['gray'], clean_gray, valid_pixels, check_valid=check_valid)
+    if gray_loss_type == "v3":
+        grayscale = gray_loss_v3(
+            student['gray'], clean_gray, valid_pixels, ratios,
+            grad_weight=gray_grad_weight, min_ratio_weight=gray_min_ratio_weight, check_valid=check_valid,
+        )
+    else:
+        grayscale = gray_loss(student['gray'], clean_gray, valid_pixels, check_valid=check_valid)
     matching = None
     if matching_weight > 0:
         if correspondences is None or student['logits'].shape[0] != 2 * len(correspondences):
@@ -92,9 +143,14 @@ def pair_losses(
             matching_loss(student['descriptors'][2*i], student['descriptors'][2*i+1], a, b, height, width)
             for i, (a, b) in enumerate(correspondences)
         ]).mean()
-    total = detector + 10 * grayscale
-    if matching is not None:
-        total = total + matching_weight * matching
+    if backbone_frozen:
+        if matching is None:
+            raise ValueError('backbone_frozen requires active matching loss')
+        total = matching_weight * matching
+    else:
+        total = detector + gray_weight * grayscale
+        if matching is not None:
+            total = total + matching_weight * matching
     return {'det': detector, 'occupancy': occupancy, 'position': position,
             'gray': grayscale, 'match': matching, 'total': total,
             'teacher_mass': terms['teacher_mass'].mean(), 'position_scale': terms['position_scale'].mean()}

@@ -25,7 +25,9 @@ def analyze_run(run: str | Path) -> dict:
     if [r['step'] for r in rows] != list(range(1, rows[-1]['step']+1)):
         raise RuntimeError('analysis needs contiguous unique update records')
     output = run/'analysis'; output.mkdir(exist_ok=True)
-    boundaries = [config['schedule']['detection_updates'], config['schedule']['detection_updates']+config['schedule']['matching_ramp']]
+    det_u = config['schedule']['detection_updates']
+    desc_w = config['schedule'].get('descriptor_warmup', 0)
+    boundaries = sorted({det_u, det_u + desc_w, det_u + desc_w + config['schedule']['matching_ramp']})
     diagnostics = [json.loads(p.read_text()) for p in sorted((run/'diagnostics').glob('step_*/summary.json'))]
     diagnostics = [r for r in diagnostics if r['step'] <= rows[-1]['step']]
     geometry = [json.loads(p.read_text()) for p in sorted((run/'validation').glob('step_*/selection.json'))]

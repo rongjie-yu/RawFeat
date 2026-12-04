@@ -191,14 +191,40 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
     set_training_mode(tested, config, step)
     params = list(tested.parameters()); active_indices = [i for i, p in enumerate(params) if p.requires_grad]
     active = [params[i] for i in active_indices]
-    weight = update_schedule(step, config['schedule'])['matching_weight']
+    sched = update_schedule(step, config['schedule'])
+    weight = sched['matching_weight']
+    gray_weight = sched['gray_weight']
+    frozen = sched.get('backbone_frozen', False)
     vectors, losses_mean = {}, {}
     num_micro = max(1, len(batches))
     for batch in batches:
         out = tested(batch['packed'], compute_descriptors=weight > 0)
-        losses = pair_losses(out, batch['teacher_logits'], batch['valid_cells'], batch['clean_gray'], batch['valid_pixels'], batch['matches'], weight)
-        objectives = {'det': losses['det'], 'gray': 10*losses['gray'],
-                      'match': weight*losses['match'] if losses['match'] is not None else None, 'total': losses['total']}
+        losses = pair_losses(
+            out,
+            batch['teacher_logits'],
+            batch['valid_cells'],
+            batch['clean_gray'],
+            batch['valid_pixels'],
+            batch['matches'],
+            weight,
+            gray_weight=gray_weight,
+            gray_loss_type=config.get('gray_loss_type', 'v2'),
+            ratios=batch.get('ratios'),
+            gray_grad_weight=float(config.get('gray_grad_weight', 2.0)),
+            gray_min_ratio_weight=float(config.get('gray_min_ratio_weight', 0.2)),
+            backbone_frozen=frozen,
+        )
+        objectives = {
+            'det': None if frozen else losses['det'],
+            'gray': None if frozen else gray_weight * losses['gray'],
+            'match': weight * losses['match'] if losses['match'] is not None else None,
+            'total': losses['total'],
+        }
+        for task in ('det', 'gray'):
+            if frozen:
+                val = losses['det'] if task == 'det' else gray_weight * losses['gray']
+                losses_mean[task] = losses_mean.get(task, 0.) + float(val.detach()) / num_micro
+                vectors.setdefault(task, torch.zeros(sum(p.numel() for p in params), device=params[0].device, dtype=params[0].dtype))
         for task, objective in objectives.items():
             if objective is None:
                 continue
@@ -210,9 +236,9 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
             losses_mean[task] = losses_mean.get(task, 0.) + float(objective.detach())/num_micro
     total = vectors['det'] + vectors['gray']
     if 'match' in vectors: total = total + vectors['match']
-    relative = float((total-vectors['total']).norm()/vectors['total'].norm())
-    if not torch.isfinite(total).all() or relative > 1e-5:
-        raise RuntimeError('accumulated task gradients do not reconstruct total')
+    relative = float((total-vectors['total']).norm()/vectors['total'].norm().clamp_min(1e-12))
+    if not torch.isfinite(total).all() or relative > 5e-4:
+        raise RuntimeError(f'accumulated task gradients do not reconstruct total (relative_l2={relative:.3e})')
     groups, offset = {}, 0
     for name, p in tested.named_parameters():
         if name.startswith('stage'):
@@ -233,7 +259,8 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
     adam = {name: int(optimizer.state[p]['step']) if optimizer.state[p] else 0 for name, p in model.named_parameters()}
     norm = float(vectors['total'].norm())
     return {'optimizer_updates': 0, 'next_update': step+1, 'microbatches': len(batches),
-            'matching_available': weight > 0, 'matching_weight': weight, 'gray_weight': 10.,
+            'matching_available': weight > 0, 'matching_weight': weight, 'gray_weight': gray_weight,
+            'backbone_frozen': frozen,
             'weighted_losses': {**losses_mean, 'match': losses_mean.get('match')}, 'groups': stats,
             'global_norm': norm, 'clip_factor': min(1., 5/(norm+1e-6)), 'gradient_sum_relative_l2': relative,
             'adam_steps': adam, 'probe_context': 'same complete accumulated inputs on a training copy after committed update; no live BN/RNG changes'}

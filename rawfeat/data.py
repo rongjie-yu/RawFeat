@@ -23,41 +23,62 @@ HEIGHT = 480
 WIDTH = 640
 
 _THREAD_LOCAL = threading.local()
-_GEOMETRY_CACHE: dict[int, tuple[torch.nn.Module, torch.nn.Module, torch.Tensor]] = {}
+_GEOMETRY_CACHE: dict[tuple[int, str], tuple[torch.nn.Module, torch.nn.Module, torch.Tensor, float]] = {}
 _FULL_VALID_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
-def _appearance_pipeline() -> A.Compose:
-    pipe = getattr(_THREAD_LOCAL, "appearance_pipeline", None)
+def _appearance_pipeline(noop_prob: float = 0.70) -> A.Compose:
+    cache = getattr(_THREAD_LOCAL, "appearance_pipelines", None)
+    if cache is None:
+        cache = {}
+        _THREAD_LOCAL.appearance_pipelines = cache
+    key = round(float(noop_prob), 4)
+    pipe = cache.get(key)
     if pipe is None:
+        rem = max(0.0, 1.0 - float(noop_prob)) / 6.0
         transforms = A.OneOf([
-            A.NoOp(p=0.70),
-            A.ColorJitter(brightness=(0.9, 1.1), contrast=(1, 1), saturation=(1, 1), hue=(0, 0), p=0.05),
-            A.ColorJitter(brightness=(1, 1), contrast=(0.85, 1.15), saturation=(1, 1), hue=(0, 0), p=0.05),
-            A.RandomGamma(gamma_limit=(85, 115), p=0.05),
-            A.ColorJitter(brightness=(1, 1), contrast=(1, 1), saturation=(0.8, 1.2), hue=(0, 0), p=0.05),
-            A.PlasmaShadow(shadow_intensity_range=(0.1, 0.35), roughness=0.7, p=0.05),
+            A.NoOp(p=float(noop_prob)),
+            A.ColorJitter(brightness=(0.9, 1.1), contrast=(1, 1), saturation=(1, 1), hue=(0, 0), p=rem),
+            A.ColorJitter(brightness=(1, 1), contrast=(0.85, 1.15), saturation=(1, 1), hue=(0, 0), p=rem),
+            A.RandomGamma(gamma_limit=(85, 115), p=rem),
+            A.ColorJitter(brightness=(1, 1), contrast=(1, 1), saturation=(0.8, 1.2), hue=(0, 0), p=rem),
+            A.PlasmaShadow(shadow_intensity_range=(0.1, 0.35), roughness=0.7, p=rem),
             A.OneOf([
                 A.GaussianBlur(blur_limit=0, sigma_limit=(0.3, 1.0), p=0.5),
                 A.MotionBlur(blur_limit=(3, 5), angle_range=(0, 180), direction_range=(0, 0), allow_shifted=False, p=0.5),
-            ], p=0.05),
+            ], p=rem),
         ], p=1)
         pipe = A.Compose([transforms], seed=0)
-        _THREAD_LOCAL.appearance_pipeline = pipe
+        cache[key] = pipe
     return pipe
 
 
-def _geometry_modules(device: torch.device) -> tuple[torch.nn.Module, torch.nn.Module, torch.Tensor]:
-    key = device.index if device.type == "cuda" and device.index is not None else (-1 if device.type != "cuda" else torch.cuda.current_device())
+def _geometry_modules(
+    device: torch.device,
+    preset: str = "v2",
+) -> tuple[torch.nn.Module, torch.nn.Module, torch.Tensor, float]:
+    dev_key = device.index if device.type == "cuda" and device.index is not None else (-1 if device.type != "cuda" else torch.cuda.current_device())
+    key = (dev_key, preset)
     cached = _GEOMETRY_CACHE.get(key)
     if cached is None:
-        affine = kornia.augmentation.RandomAffine(30.0, translate=(0.1, 0.1), scale=(0.8, 1.2), p=1.0).to(device)
+        if preset == "v3b":
+            affine = kornia.augmentation.RandomAffine(
+                30.0, translate=(0.1, 0.1), scale=(0.65, 1.45), shear=(-20.0, 20.0, -20.0, 20.0), p=1.0
+            ).to(device)
+            dist_scale = 0.35
+            min_cov = 0.35
+        elif preset == "v2":
+            affine = kornia.augmentation.RandomAffine(30.0, translate=(0.1, 0.1), scale=(0.8, 1.2), p=1.0).to(device)
+            dist_scale = 0.15
+            min_cov = 0.50
+        else:
+            raise ValueError(f"unsupported geometry_preset: {preset!r}")
         perspective = kornia.augmentation.RandomPerspective(
-            distortion_scale=torch.tensor(0.15, device=device, dtype=torch.float32), p=1.0
+            distortion_scale=torch.tensor(dist_scale, device=device, dtype=torch.float32), p=1.0
         ).to(device)
         perspective.set_rng_device_and_dtype(device=device, dtype=torch.float32)
         dummy = torch.zeros((1, 1, HEIGHT, WIDTH), device=device)
-        cached = (affine, perspective, dummy)
+        cached = (affine, perspective, dummy, min_cov)
         _GEOMETRY_CACHE[key] = cached
     return cached
 
@@ -75,6 +96,7 @@ class PairRequest:
     ratio_b: float
     clean: bool = False
     rgb_gain: float = 1.0
+    rgb_gain_b: float | None = None
 
 
 def image_paths(coco_root: str | Path, split: str | None = None) -> list[Path]:
@@ -108,16 +130,24 @@ def crop_rgb(path: str | Path, seed: int, *, fixed: bool = False) -> tuple[np.nd
                   "scale_y": resized_height / source_height}
 
 
-def appearance(image: np.ndarray, seed: int) -> np.ndarray:
-    pipe = _appearance_pipeline()
+def appearance(image: np.ndarray, seed: int, *, noop_prob: float = 0.70) -> np.ndarray:
+    pipe = _appearance_pipeline(noop_prob)
     pipe.set_random_seed(seed)
     return pipe(image=image)["image"]
 
 
-def prepare_pair_images(request: PairRequest, *, fixed_crop: bool = False) -> tuple[np.ndarray, dict]:
+def prepare_pair_images(
+    request: PairRequest,
+    *,
+    fixed_crop: bool = False,
+    appearance_noop_prob: float = 0.70,
+) -> tuple[np.ndarray, dict]:
     """Pure CPU deterministic crop + dual-view appearance synthesis."""
     base, crop = crop_rgb(request.image, request.crop_seed, fixed=fixed_crop)
-    images = np.stack((appearance(base, request.appearance_a_seed), appearance(base, request.appearance_b_seed)))
+    images = np.stack((
+        appearance(base, request.appearance_a_seed, noop_prob=appearance_noop_prob),
+        appearance(base, request.appearance_b_seed, noop_prob=appearance_noop_prob),
+    ))
     return images, crop
 
 
@@ -142,8 +172,14 @@ def _erode_masks(region: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return eroded, cells[:, 0]
 
 
-def _sample_homography_attempt(seed: int, attempt: int, device: torch.device) -> torch.Tensor:
-    affine, perspective, dummy = _geometry_modules(device)
+def _sample_homography_attempt(
+    seed: int,
+    attempt: int,
+    device: torch.device,
+    *,
+    preset: str = "v2",
+) -> torch.Tensor:
+    affine, perspective, dummy, _ = _geometry_modules(device, preset)
     devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
     with torch.random.fork_rng(devices=devices):
         torch.manual_seed(seed + attempt)
@@ -167,29 +203,34 @@ def _geometry_matrix_with_masks(
     device: torch.device,
     max_attempts: int = 30,
     start_attempt: int = 0,
+    *,
+    preset: str = "v2",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     full_eroded, full_cells = _full_valid_masks(device)
+    _, _, _, min_cov = _geometry_modules(device, preset)
     for attempt in range(start_attempt, max_attempts):
-        homography = _sample_homography_attempt(seed, attempt, device)
+        homography = _sample_homography_attempt(seed, attempt, device, preset=preset)
         both = torch.stack((homography, torch.linalg.inv(homography)), dim=0)
         eroded, cells = _valid_masks_batched(both)
         cov = eroded.flatten(1).float().mean(dim=1)
-        if cov[0] >= 0.5 and cov[1] >= 0.5:
+        if cov[0] >= min_cov and cov[1] >= min_cov:
             valid_pixels = torch.cat((full_eroded, eroded[0:1]), dim=0)
             valid_cells = torch.cat((full_cells, cells[0:1]), dim=0)
             return homography, valid_pixels, valid_cells
-    raise RuntimeError("could not sample a geometric pair with >=50% common coverage")
+    raise RuntimeError(f"could not sample a geometric pair with >={min_cov:.0%} common coverage")
 
 
 def _geometry_batch_with_masks(
     seeds: list[int],
     device: torch.device,
     max_attempts: int = 30,
+    *,
+    preset: str = "v2",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Batched attempt-0 homography + mask check with exact per-slot retry fallback."""
     b = len(seeds)
     full_eroded, full_cells = _full_valid_masks(device)
-    affine, perspective, dummy = _geometry_modules(device)
+    affine, perspective, dummy, min_cov = _geometry_modules(device, preset)
     devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
     pas, pps = [], []
     with torch.random.fork_rng(devices=devices):
@@ -207,14 +248,16 @@ def _geometry_batch_with_masks(
     both = torch.cat((h0, torch.linalg.inv(h0)), dim=0)
     eroded_both, cells_both = _valid_masks_batched(both)
     cov = eroded_both.flatten(1).float().mean(dim=1)
-    ok = ((cov[:b] >= 0.5) & (cov[b:] >= 0.5)).tolist()
+    ok = ((cov[:b] >= min_cov) & (cov[b:] >= min_cov)).tolist()
 
     homographies = list(h0.unbind(0))
     eroded_b = list(eroded_both[:b].unbind(0))
     cells_b = list(cells_both[:b].unbind(0))
     for i, passed in enumerate(ok):
         if not passed:
-            h_i, vp_i, vc_i = _geometry_matrix_with_masks(seeds[i], device, max_attempts=max_attempts, start_attempt=1)
+            h_i, vp_i, vc_i = _geometry_matrix_with_masks(
+                seeds[i], device, max_attempts=max_attempts, start_attempt=1, preset=preset
+            )
             homographies[i] = h_i
             eroded_b[i] = vp_i[1]
             cells_b[i] = vc_i[1]
@@ -251,11 +294,20 @@ def valid_masks(homography: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class PairGenerator:
-    def __init__(self, eld: CanonELD, device: torch.device):
+    def __init__(
+        self,
+        eld: CanonELD,
+        device: torch.device,
+        *,
+        geometry_preset: str = "v2",
+        appearance_noop_prob: float = 0.70,
+    ):
         if device.type != "cuda":
             raise RuntimeError("Raw pair generation requires CUDA")
         self.eld = eld
         self.device = device
+        self.geometry_preset = geometry_preset
+        self.appearance_noop_prob = appearance_noop_prob
 
     def _finish_base(
         self,
@@ -286,10 +338,16 @@ class PairGenerator:
 
     @torch.no_grad()
     def generate_base(self, request: PairRequest, *, fixed_crop: bool = False) -> dict:
-        images, crop = prepare_pair_images(request, fixed_crop=fixed_crop)
-        homography, valid_pixels, valid_cells = _geometry_matrix_with_masks(request.geometry_seed, self.device)
+        images, crop = prepare_pair_images(
+            request, fixed_crop=fixed_crop, appearance_noop_prob=self.appearance_noop_prob
+        )
+        homography, valid_pixels, valid_cells = _geometry_matrix_with_masks(
+            request.geometry_seed, self.device, preset=self.geometry_preset
+        )
         srgb = torch.from_numpy(images).to(self.device).permute(0, 3, 1, 2).contiguous().float() / 255
-        sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=request.rgb_gain)
+        gain_b = request.rgb_gain if request.rgb_gain_b is None else request.rgb_gain_b
+        gains = torch.tensor([request.rgb_gain, gain_b], device=self.device, dtype=srgb.dtype)
+        sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=gains)
         return self._finish_base(
             srgb, sensor, homography, crop, request.image, precomputed_masks=(valid_pixels, valid_cells)
         )
@@ -317,15 +375,22 @@ class PairGenerator:
     ) -> dict:
         """Batched GPU synthesis for a microbatch of pairs; mathematically identical to generate()."""
         if prepared_images is None:
-            prepared_images = [prepare_pair_images(req, fixed_crop=fixed_crop) for req in requests]
+            prepared_images = [
+                prepare_pair_images(req, fixed_crop=fixed_crop, appearance_noop_prob=self.appearance_noop_prob)
+                for req in requests
+            ]
         b = len(requests)
         images_all = np.concatenate([imgs for imgs, _ in prepared_images], axis=0)
         homographies, valid_pixels, valid_cells = _geometry_batch_with_masks(
-            [req.geometry_seed for req in requests], self.device
+            [req.geometry_seed for req in requests], self.device, preset=self.geometry_preset
         )
         srgb = torch.from_numpy(images_all).to(self.device).permute(0, 3, 1, 2).contiguous().float() / 255
         rgb_gains = torch.tensor(
-            [g for req in requests for g in (req.rgb_gain, req.rgb_gain)],
+            [
+                g
+                for req in requests
+                for g in (req.rgb_gain, req.rgb_gain if req.rgb_gain_b is None else req.rgb_gain_b)
+            ],
             device=self.device,
             dtype=srgb.dtype,
         )

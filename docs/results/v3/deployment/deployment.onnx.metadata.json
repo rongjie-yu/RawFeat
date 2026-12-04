@@ -1,0 +1,110 @@
+{
+  "format": "rawfeat.onnx.v1",
+  "source_checkpoint": "/homes/rongjie/projects/RawFeat/outputs/formal_v3_100k/checkpoint_step_100000_bnrecal.pt",
+  "source_checkpoint_sha256": "b40494de5278efe1d7dc5d3d662c3fd048a4cdbce47f4cf37b763e0178e7ef79",
+  "source_kind": "training",
+  "source_step": 100000,
+  "structure": {
+    "repvgg_block_count": 11,
+    "expected_repvgg_block_count": 11,
+    "fused_block_count": 11,
+    "fused_block_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "branch_block_indices": [],
+    "gray_modules": [],
+    "auxiliary": false,
+    "outputs": [
+      "logits",
+      "descriptors"
+    ],
+    "is_deployed": true
+  },
+  "onnx_path": "/homes/rongjie/projects/RawFeat/outputs/deployment/v3/step100000_bnrecal/deployment.onnx",
+  "onnx_sha256": "de592bc4b47bc8fca423e9722765a0f8a9094c6df089c4ff90a0ce4f94cdbbc9",
+  "opset": 17,
+  "precision": "FP32",
+  "fused": true,
+  "gray_removed": true,
+  "auxiliary": false,
+  "inputs": [
+    {
+      "name": "packed",
+      "shape": [
+        1,
+        4,
+        240,
+        320
+      ],
+      "layout": "NCHW",
+      "spatial_unit": "packed Bayer"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "logits",
+      "channels": 65,
+      "spatial_scale": "packed / 4"
+    },
+    {
+      "name": "descriptors",
+      "channels": 128,
+      "spatial_scale": "packed / 4"
+    }
+  ],
+  "dynamic_axes": {
+    "packed": {
+      "0": "batch",
+      "2": "packed_height",
+      "3": "packed_width"
+    },
+    "logits": {
+      "0": "batch",
+      "2": "grid_height",
+      "3": "grid_width"
+    },
+    "descriptors": {
+      "0": "batch",
+      "2": "grid_height",
+      "3": "grid_width"
+    }
+  },
+  "validation": {
+    "graph": {
+      "checked": true,
+      "node_count": 30,
+      "input_names": [
+        "packed"
+      ],
+      "output_names": [
+        "logits",
+        "descriptors"
+      ]
+    },
+    "runtime": {
+      "checked": true,
+      "available": true,
+      "providers": [
+        "CPUExecutionProvider"
+      ],
+      "max_abs": {
+        "logits": 8.58306884765625e-06,
+        "descriptors": 4.172325134277344e-07
+      },
+      "mean_abs": {
+        "logits": 9.159782052847731e-07,
+        "descriptors": 5.37809938805367e-08
+      }
+    }
+  }
+}

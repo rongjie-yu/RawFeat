@@ -1,0 +1,44 @@
+mode: formal
+device: cuda:0
+seed: 42
+coco_root: /homes/rongjie/datasets/coco
+superpoint_repo: third_party/SuperPointPretrainedNetwork
+eld_calibration: third_party/ELD/camera_params/release/CanonEOS5D4_params.npy
+validation_manifest: manifests/coco_val2017_seed2027.json
+validation_cache: outputs/validation_cache_unprocessing
+baseline_summary: outputs/baseline_unprocessing/summary.json
+output: outputs/ablation_v3_run2_30k
+batch_pairs: 4
+accumulation: 4
+weight_decay: 0.0001
+gradient_clip: 5.0
+bn_momentum: 0.01
+recalibrate_bn_pairs: 256
+gray_loss_type: v3
+gray_grad_weight: 2.0
+gray_min_ratio_weight: 0.2
+geometry_preset: v3b
+independent_rgb_gain: true
+appearance_noop_prob: 0.40
+log_interval: 50
+validation_interval: 5000
+validation_images: 256
+diagnostic_interval: 2500
+diagnostic_images: 16
+checkpoint_interval: 5000
+probe_interval: 5000
+schedule:
+  updates: 30000
+  detection_updates: 10000
+  descriptor_warmup: 2000
+  matching_ramp: 2000
+  matching_weight_max: 0.4
+  gray_weight_initial: 0.1
+  gray_weight_final: 2.5
+  gray_warmup: 2000
+  lr_initial: 0.000003
+  lr_peak: 0.0003
+  lr_min: 0.000003
+  lr_warmup: 1000
+  ratio_start: 1000
+  ratio_end: 8000

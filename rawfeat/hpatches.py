@@ -662,7 +662,7 @@ def _estimate_homography(feature_a: dict[str, np.ndarray], feature_b: dict[str, 
         return None
     cv2.setRNGSeed(seed)
     estimated, _ = cv2.findHomography(
-        feature_a["points"][index_a], feature_b["points"][index_b], cv2.RANSAC,
+        feature_a["points"][index_a], feature_b["points"][index_b], cv2.USAC_MAGSAC,
         ransacReprojThreshold=3.0, maxIters=10000, confidence=0.999,
     )
     if estimated is None or not np.isfinite(estimated).all() or abs(float(np.linalg.det(estimated))) < 1e-12:

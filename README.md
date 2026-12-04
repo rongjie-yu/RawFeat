@@ -4,7 +4,9 @@ RawFeat 以低照度相机的四通道 Bayer Raw 数据为输入，同时输出�
 
 训练阶段使用冻结的官方 SuperPoint 作为教师，蒸馏其关键点检测分布；同时利用几何对应训练描述子，并增加灰度恢复分支，引导共享骨干学习部分降噪能力。部署时融合 RepVGG 多分支并删除灰度分支，因此推理阶段只保留检测和描述子两条路径。
 
-当前版本是 **v2**（Unprocessing 版）。v2 用 Brooks Unprocessing（Canon EOS 5D4 D65 CCM + 固定白平衡）替换了 v1 的 InvISP，并优化了在线数据管线与断点续训（100000 步总耗时约 24 小时，相比 v1 的 106 小时提速 4.4×），首选权重为 [step 76000](weights/v2/checkpoint_step_076000.pt)（附融合无 gray 部署版 [deployment_step_076000.pt](weights/v2/deployment_step_076000.pt) 与 [deployment_step_076000.onnx](weights/v2/deployment_step_076000.onnx)）。在固定 COCO Unprocessing Raw 验证协议（256 源 / 1536 对）上，RawFeat v2 的五档含噪 H-AUC@5 为 **68.8401%**，MeanAD+SuperPoint 为 **65.0769%**（**+3.7632 pp**，全 6 档均超越对照）。详见 [v2 权重说明](weights/v2/README.md) 与 [v2 结果快照](docs/results/v2/)。
+当前版本是 **v3**（`configs/formal_v3.yaml`）。v3 在 v2（Brooks Unprocessing + Canon ELD 物理噪声）基础上，全链路将单应评估切换为低方差的 `cv2.USAC_MAGSAC`，并将训练升级为低动量 BN（`bn_momentum=0.01` + 训后 512 对重校准）、Phase B1 主干冻结描述子预热、暗部边缘加权 `gray_v3` 辅助损失，以及面向大视角与极暗光照的 `V3-B` 几何和独立宽域 `rgb_gain` 数据增强。首选权重为 [step 100000_bnrecal](weights/v3/checkpoint_step_100000_bnrecal.pt)（附融合无 gray 部署版 [deployment_step_100000_bnrecal.pt](weights/v3/deployment_step_100000_bnrecal.pt) 与 [deployment_step_100000_bnrecal.onnx](weights/v3/deployment_step_100000_bnrecal.onnx)，RTX 5090 单图前向中位 `0.824 ms`）。在完整 116-seq HPatches（单图 FP32，`USAC_MAGSAC@5`）上，RawFeat v3 五档含噪均值达 **62.27%**（Clean **72.11%**），较同口径 v2-100k（`60.22%`）提升 **+2.05 pp**、较 MeanAD+SuperPoint（`57.53%`）提升 **+4.74 pp**，其中 **Viewpoint 首次在 Clean（66.23% vs 65.97%）与全部 5 档噪声上全面超越 SuperPoint**；在固定 COCO 验证集上 `100k_bnrecal` 达 **81.50%**、`best_geometry` (`step 70k`) 达 **82.15%**（MeanAD+SuperPoint 为 `75.06%`）。详见 [v3 权重说明](weights/v3/README.md)、[v3 完整报告](docs/formal_v3_training_and_evaluation_report_20261204.md) 与 [v3 结果快照](docs/results/v3/)。
+
+历史版本 **v2**（Unprocessing 版）首选权重为 [step 76000](weights/v2/checkpoint_step_076000.pt)（附部署版 [deployment_step_076000.pt](weights/v2/deployment_step_076000.pt) 与 [deployment_step_076000.onnx](weights/v2/deployment_step_076000.onnx)），旧 RANSAC 口径下 COCO 五档含噪 H-AUC@5 为 **68.8401%** vs MeanAD+SuperPoint **65.0769%**（+3.7632 pp），详见 [v2 权重说明](weights/v2/README.md) 与 [v2 结果快照](docs/results/v2/)。
 
 历史版本 **v1**（InvISP 版）首选权重为 [step 96000](weights/v1/checkpoint_step_096000.pt)，COCO 五档含噪 H-AUC@5 为 **68.0846%** vs MeanAD+SuperPoint **65.6030%**（+2.4816 pp），详见 [v1 权重说明](weights/v1/README.md) 与 [v1 训练分析](docs/formal_training_analysis_20261007.md)。
 
@@ -224,9 +226,41 @@ $$
 
 `K` 是评估图像对的数量，`e_k` 是第 `k` 对图像四个角点的平均投影误差，`T` 是误差阈值（例如 1、3、5 像素）。每对图像的贡献被限制在 0 到 1：误差为 0 时贡献为 1，误差达到或超过 `T` 时贡献为 0。因此 H-AUC@5 越高表示几何估计越准；它不是关键点检测召回率，也不是“5 像素以内的样本比例”。报告同时给出 `success≤5`、匹配精度、重复性、检测点数和失败数，避免只看一个分数。
 
-## 6. v2 与 v1 评估结果
+## 6. v3、v2 与 v1 评估结果
 
-### 6.0 v2 COCO 固定 Raw 验证结果（Unprocessing + ELD，256 源 / 1536 对）
+### 6.0 v3 评估结果（`USAC_MAGSAC`，Unprocessing + ELD）
+
+完整训练与消融分析见 [v3 完整报告](docs/formal_v3_training_and_evaluation_report_20261204.md)，证据归档于 [docs/results/v3](docs/results/v3/) 与 [docs/results/hpatches_v3](docs/results/hpatches_v3/)。
+
+#### v3 HPatches 合成 Raw 评估结果（116 序列 / 580 对 / 单图 FP32，`USAC_MAGSAC@5`）
+
+| 分组 / 模型 | 五档含噪均值 (`M@5`) | Clean (`M@5`) | `M@1` | 匹配精度 | 1× / 4× / 16× / 64× / 100× |
+|---|---:|---:|---:|---:|---|
+| **ALL** — **RawFeat v3 (`100k_bnrecal`)** | **62.27%** | **72.11%** | **13.87%** | **54.4%** | 71.1 / 70.0 / 65.8 / 54.7 / 49.7 |
+| **ALL** — RawFeat v2 (`step 76k`) | 60.22% | 70.03% | 12.72% | 52.8% | 69.0 / 66.8 / 63.3 / 54.4 / 47.6 |
+| **ALL** — MeanAD+SuperPoint | 57.53% | 72.80% | 13.38% | 52.4% | 71.6 / 69.7 / 62.5 / 45.7 / 38.1 |
+| **Viewpoint** — **RawFeat v3 (`100k_bnrecal`)** | **59.36%** | **66.23%** | **13.74%** | **54.8%** | 66.3 / 65.5 / 62.5 / 52.5 / 50.0 |
+| **Viewpoint** — RawFeat v2 (`step 76k`) | 56.30% | 63.35% | 11.84% | 52.1% | 62.6 / 60.7 / 59.8 / 50.6 / 47.8 |
+| **Viewpoint** — MeanAD+SuperPoint | 54.18% | 65.97% | 12.22% | 51.5% | 65.6 / 65.0 / 59.6 / 42.2 / 38.5 |
+| **Illumination** — **RawFeat v3 (`100k_bnrecal`)** | **65.28%** | 78.20% | 14.01% | **54.1%** | 76.1 / 74.6 / 69.2 / 57.1 / 49.4 |
+| **Illumination** — RawFeat v2 (`step 76k`) | 64.27% | 76.94% | 13.63% | 53.5% | 75.5 / 73.2 / 66.9 / 58.3 / 47.4 |
+| **Illumination** — MeanAD+SuperPoint | 61.00% | **79.88%** | **14.57%** | 53.3% | 77.8 / 74.6 / 65.5 / 49.4 / 37.7 |
+
+#### v3 COCO 固定 Raw 验证结果（256 源 / 1536 对，`USAC_MAGSAC@5`）
+
+| 条件 | RawFeat v3 (`100k_bnrecal`) | RawFeat v3 (`step 70k`) | MeanAD+SuperPoint | `100k_bnrecal`−SP |
+|---|---:|---:|---:|---:|
+| clean | 92.31% | **92.47%** | 91.59% | +0.72 pp |
+| ratio1 | 90.63% | **90.77%** | 89.97% | +0.66 pp |
+| ratio4 | 88.81% | **88.94%** | 87.23% | +1.58 pp |
+| ratio16 | 83.21% | **84.28%** | 80.06% | +3.15 pp |
+| ratio64 | 75.24% | **75.44%** | 63.53% | +11.71 pp |
+| ratio100 | 69.60% | **71.30%** | 54.50% | +15.10 pp |
+| **五档含噪平均** | **81.50%** | **82.15%** | **75.06%** | **+6.44 pp** |
+
+融合部署版 [deployment_step_100000_bnrecal.pt](weights/v3/deployment_step_100000_bnrecal.pt)（11/11 RepVGG 融合、无 gray 分支、595,105 参数、4.03G MACs）在 RTX 5090 单图 `[1,4,240,320]` 网络前向中位延迟 **0.824 ms**（均值 **0.828 ms**，1,207.5 images/s），并已同步导出通过 ONNX Runtime 与动态尺寸核验的 [deployment_step_100000_bnrecal.onnx](weights/v3/deployment_step_100000_bnrecal.onnx)。
+
+### 6.1 v2 COCO 固定 Raw 验证结果（历史 RANSAC 口径，Unprocessing + ELD，256 源 / 1536 对）
 
 使用 v2 首选权重 [step 76000](weights/v2/checkpoint_step_076000.pt)（协议 `rawfeat.coco.unprocessing.v1`，结果归档于 [docs/results/v2](docs/results/v2/)）：
 

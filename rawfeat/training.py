@@ -125,13 +125,24 @@ def make_optimizer(model: RawFeatureExtractor, config: dict[str, Any]) -> torch.
 
 
 def set_training_mode(model: RawFeatureExtractor, config: dict[str, Any], step: int = 0) -> None:
-    model.train()
-    active = matching_coefficient(step, config["schedule"]) > 0
-    model.descriptor.train(active)
-    model.descriptor.requires_grad_(active)
-    if not active:
-        for p in model.descriptor.parameters():
+    sched = update_schedule(step, config["schedule"])
+    active = sched["matching_weight"] > 0
+    frozen = sched.get("backbone_frozen", False)
+    if frozen:
+        model.eval()
+        model.requires_grad_(False)
+        for p in model.parameters():
             p.grad = None
+        model.descriptor.train(True)
+        model.descriptor.requires_grad_(True)
+    else:
+        model.train(True)
+        model.requires_grad_(True)
+        model.descriptor.train(active)
+        model.descriptor.requires_grad_(active)
+        if not active:
+            for p in model.descriptor.parameters():
+                p.grad = None
 
 
 def training_request(
@@ -146,6 +157,11 @@ def training_request(
     values = rng.integers(0, 2**31 - 1, size=8).tolist()
     ratio_a = sample_ratio(step, float(rng.random()), config["schedule"])
     ratio_b = sample_ratio(step, float(rng.random()), config["schedule"])
+    if config.get("independent_rgb_gain", False):
+        gain_seeds = np.random.SeedSequence([values[7], 1]).generate_state(2, dtype=np.uint32)
+        rgb_gain = sample_rgb_gain(int(gain_seeds[0]), mean=0.75, std=0.25, min_inv_gain=0.15, max_inv_gain=1.25)
+        rgb_gain_b = sample_rgb_gain(int(gain_seeds[1]), mean=0.75, std=0.25, min_inv_gain=0.15, max_inv_gain=1.25)
+        return PairRequest(image, *values[:6], ratio_a, ratio_b, rgb_gain=rgb_gain, rgb_gain_b=rgb_gain_b), values[6]
     rgb_gain = sample_rgb_gain(values[7])
     return PairRequest(image, *values[:6], ratio_a, ratio_b, rgb_gain=rgb_gain), values[6]
 
@@ -199,11 +215,12 @@ class _MicrobatchPrefetcher:
         requests: list[PairRequest] = []
         corr_seeds: list[int] = []
         futures: list[Future] = []
+        noop_prob = float(self.config.get("appearance_noop_prob", 0.70))
         for slot in range(self.batch_pairs):
             req, cseed = training_request(self.paths, self.config["seed"], cursor + slot, step_index, self.config)
             requests.append(req)
             corr_seeds.append(cseed)
-            futures.append(self._executor.submit(prepare_pair_images, req))
+            futures.append(self._executor.submit(prepare_pair_images, req, appearance_noop_prob=noop_prob))
         self._queue.append((step_index, micro, requests, corr_seeds, futures))
         self._next_micro += 1
         if self._next_micro >= self.accumulation:
@@ -278,6 +295,7 @@ def make_microbatch(
         "valid_pixels": generated["valid_pixels"],
         "teacher_logits": logits,
         "matches": matches,
+        "ratios": generated["ratios"],
     }
     vc_sum = batch["valid_cells"].sum()
     vp_sum = batch["valid_pixels"].sum()
@@ -348,6 +366,49 @@ def retain_checkpoints(output: Path, boundaries: set[int], *, keep_recent: int =
             p.unlink()
 
 
+@torch.no_grad()
+def recalibrate_bn(
+    model: RawFeatureExtractor,
+    generator: PairGenerator,
+    paths: list[Path],
+    config: dict[str, Any],
+    device: torch.device,
+    *,
+    num_pairs: int = 256,
+) -> RawFeatureExtractor:
+    """Recompute exact cumulative BN running statistics on balanced train2017 samples (copy only)."""
+    recalibrated = copy.deepcopy(model).to(device).train()
+    for module in recalibrated.modules():
+        if isinstance(module, torch.nn.BatchNorm2d):
+            module.reset_running_stats()
+            module.momentum = None
+    rng = np.random.default_rng(int(config["seed"]) + 99991)
+    indices = rng.choice(len(paths), size=min(num_pairs, len(paths)), replace=False)
+    batch_pairs = int(config["batch_pairs"])
+    noop_prob = float(config.get("appearance_noop_prob", 0.70))
+    indep_gain = bool(config.get("independent_rgb_gain", False))
+    for start in range(0, len(indices), batch_pairs):
+        reqs = []
+        for offset, idx in enumerate(indices[start : start + batch_pairs]):
+            seeds = rng.integers(0, 2**31 - 1, size=7).tolist()
+            is_clean = ((start + offset) % 10 == 0)
+            ra = 1.0 if is_clean else math.exp(float(rng.random()) * math.log(100.0))
+            rb = 1.0 if is_clean else math.exp(float(rng.random()) * math.log(100.0))
+            if indep_gain:
+                gseeds = np.random.SeedSequence([seeds[6], 1]).generate_state(2, dtype=np.uint32)
+                ga = sample_rgb_gain(int(gseeds[0]), mean=0.75, std=0.25, min_inv_gain=0.15, max_inv_gain=1.25)
+                gb = sample_rgb_gain(int(gseeds[1]), mean=0.75, std=0.25, min_inv_gain=0.15, max_inv_gain=1.25)
+            else:
+                ga = sample_rgb_gain(seeds[6])
+                gb = None
+            reqs.append(PairRequest(str(paths[int(idx)]), *seeds[:6], ra, rb, clean=is_clean, rgb_gain=ga, rgb_gain_b=gb))
+        prepared = [prepare_pair_images(r, appearance_noop_prob=noop_prob) for r in reqs]
+        generated = generator.generate_batch(reqs, prepared_images=prepared)
+        recalibrated(generated["packed"].to(device), compute_descriptors=True)
+    recalibrated.eval()
+    return recalibrated
+
+
 def _has_validation_assets(config: dict[str, Any]) -> bool:
     manifest = config.get("validation_manifest")
     cache = config.get("validation_cache")
@@ -384,10 +445,15 @@ def train(
     torch.cuda.manual_seed_all(config["seed"])
 
     paths = training_paths(config)
-    student = RawFeatureExtractor().to(device)
+    student = RawFeatureExtractor(bn_momentum=float(config.get("bn_momentum", 0.1))).to(device)
     optimizer = make_optimizer(student, config)
     teacher = load_teacher(config["superpoint_repo"], device)
-    generator = PairGenerator(CanonELD(config["eld_calibration"]), device)
+    generator = PairGenerator(
+        CanonELD(config["eld_calibration"]),
+        device,
+        geometry_preset=str(config.get("geometry_preset", "v2")),
+        appearance_noop_prob=float(config.get("appearance_noop_prob", 0.70)),
+    )
 
     step, clipped_count, best, validation = 0, 0, {"det": None, "geometry": None}, None
     output.mkdir(parents=True, exist_ok=True)
@@ -422,9 +488,12 @@ def train(
     effective_batch = config["batch_pairs"] * config["accumulation"]
     accumulation = config["accumulation"]
     grad_clip = float(config["gradient_clip"])
+    det_updates = config["schedule"]["detection_updates"]
+    desc_warmup = config["schedule"].get("descriptor_warmup", 0)
     boundaries = {
-        config["schedule"]["detection_updates"],
-        config["schedule"]["detection_updates"] + config["schedule"]["matching_ramp"],
+        det_updates,
+        det_updates + desc_warmup,
+        det_updates + desc_warmup + config["schedule"]["matching_ramp"],
         config["schedule"]["updates"],
     }
     can_validate = _has_validation_assets(config)
@@ -492,6 +561,12 @@ def train(
                     batch["valid_pixels"],
                     batch["matches"],
                     schedule["matching_weight"],
+                    gray_weight=schedule["gray_weight"],
+                    gray_loss_type=str(config.get("gray_loss_type", "v2")),
+                    ratios=batch["ratios"],
+                    gray_grad_weight=float(config.get("gray_grad_weight", 2.0)),
+                    gray_min_ratio_weight=float(config.get("gray_min_ratio_weight", 0.2)),
+                    backbone_frozen=bool(schedule.get("backbone_frozen", False)),
                     check_valid=False,
                 )
                 (losses["total"] / accumulation).backward()
@@ -546,7 +621,7 @@ def train(
                 **{f"loss_{k}": v for k, v in totals.items() if k not in ("teacher_mass", "position_scale")},
                 "teacher_mass": totals["teacher_mass"],
                 "position_scale": totals["position_scale"],
-                "loss_gray_weighted": 10.0 * float(totals["gray"]),
+                "loss_gray_weighted": float(schedule["gray_weight"]) * float(totals["gray"]),
                 "loss_match_weighted": None if totals["match"] is None else schedule["matching_weight"] * float(totals["match"]),
                 "gradient_norm_before_clip": norm,
                 "clip_factor": min(1.0, grad_clip / (norm + 1e-6)),
@@ -564,7 +639,7 @@ def train(
             if completed == 1 or completed % config["log_interval"] == 0 or completed == stop or completed in boundaries:
                 for key, value in row.items():
                     if key != "step" and isinstance(value, (int, float)):
-                        writer.add_scalar(key, value, completed)
+                        writer.add_scalar(key, int(value) if isinstance(value, bool) else value, completed)
                 for label, value in row["ratio_counts"].items():
                     writer.add_scalar("ratio_counts/" + label, value, completed)
                 writer.add_text("phase", schedule["phase"], completed)
@@ -670,6 +745,37 @@ def train(
                 "checkpoint": checkpoint_seconds,
             }) + "\n")
 
+    bn_recal_summary = None
+    recal_pairs = int(config.get("recalibrate_bn_pairs", 0))
+    if completed_step == stop and recal_pairs > 0:
+        recalibrated = recalibrate_bn(student, generator, paths, config, device, num_pairs=recal_pairs)
+        recal_ckpt = output / f"checkpoint_step_{completed_step:06d}_bnrecal.pt"
+        recal_payload = build_checkpoint(
+            recalibrated,
+            optimizer,
+            config,
+            completed_step,
+            best,
+            clipped_count,
+            validation=validation,
+            device=device,
+        )
+        save_checkpoint(recal_ckpt, recal_payload)
+        if can_validate and update_schedule(max(0, completed_step - 1), config["schedule"])["phase"] != "A":
+            baseline_summary = config.get("baseline_summary")
+            if baseline_summary and not Path(baseline_summary).is_file():
+                baseline_summary = None
+            bn_recal_summary = evaluate(
+                config["validation_manifest"],
+                config["validation_cache"],
+                output / "validation" / f"step_{completed_step:06d}_bnrecal",
+                model=recalibrated,
+                baseline_summary=baseline_summary,
+                max_images=config["validation_images"],
+            )
+            print(json.dumps({"event": "bn_recalibration", "step": completed_step, "score": bn_recal_summary["score"]}), flush=True)
+        del recalibrated
+
     if completed_step > 0:
         analyze_run(output)
     return {
@@ -678,4 +784,5 @@ def train(
         "stopped_early": stop_requested,
         "output": str(output),
         "best": best,
+        "bn_recal_score": None if bn_recal_summary is None else bn_recal_summary["score"],
     }
