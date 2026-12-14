@@ -180,12 +180,10 @@ def extract_features(
     max_points: int = 1024,
     border: int = 8,
     valid: torch.Tensor | None = None,
-    crop_offset: tuple[float, float] = (0.0, 0.0),
     compute_descriptors: bool = True,
     subpixel: str = "none",
-    points_only: bool = False,
 ) -> list[dict[str, torch.Tensor]]:
-    """Extract features. With points_only, refine coordinates but sample at integer peaks."""
+    """Extract NMS keypoints, scores, and optionally interpolated unit descriptors."""
     if subpixel not in SUBPIXEL_METHODS:
         raise ValueError(f"unknown subpixel method: {subpixel!r}")
     dense = score_map(logits) if subpixel != "none" else None
@@ -196,19 +194,15 @@ def extract_features(
     score_maps = dense.float().cpu().numpy() if dense is not None else None
     device = logits.device
     dtype = logits.dtype
-    offset = logits.new_tensor(crop_offset)
     outputs = []
     for index, (pts_np, sc_np) in enumerate(zip(all_points, all_scores)):
         refined = pts_np if score_maps is None else _refine_subpixel(score_maps[index], pts_np, subpixel)
         points = torch.from_numpy(refined).to(device=device, dtype=dtype)
         item: dict[str, torch.Tensor] = {
-            "points": points + offset,
+            "points": points,
             "scores": torch.from_numpy(sc_np).to(device=device, dtype=dtype),
         }
         if compute_descriptors and descriptors is not None:
-            sample_points = points
-            if points_only and score_maps is not None:
-                sample_points = torch.from_numpy(pts_np).to(device=device, dtype=dtype)
-            item["descriptors"] = sample_descriptors(descriptors[index], sample_points, height, width)
+            item["descriptors"] = sample_descriptors(descriptors[index], points, height, width)
         outputs.append(item)
     return outputs

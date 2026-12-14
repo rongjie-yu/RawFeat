@@ -17,24 +17,6 @@ CANON_BLUE_GAIN = 1458.0 / 1024.0
 WHITE_BALANCE = (1.0, 1024.0 / 2020.0, 1024.0 / 2020.0, 1458.0 / 2020.0)
 WB_ANCHOR = 1.0 / CANON_RED_GAIN
 
-
-def anchored_white_balance(
-    red_gain: float | torch.Tensor,
-    blue_gain: float | torch.Tensor,
-) -> tuple[float, float, float, float] | torch.Tensor:
-    """Construct brightness-anchored 4-channel RGGB white balance WB_ANCHOR * (wb_R, 1, 1, wb_B)."""
-    if isinstance(red_gain, torch.Tensor) or isinstance(blue_gain, torch.Tensor):
-        red_t = torch.as_tensor(red_gain)
-        blue_t = torch.as_tensor(blue_gain, device=red_t.device, dtype=red_t.dtype)
-        ones = torch.ones_like(red_t)
-        return torch.stack((red_t * WB_ANCHOR, ones * WB_ANCHOR, ones * WB_ANCHOR, blue_t * WB_ANCHOR), dim=-1)
-    return (
-        WB_ANCHOR * float(red_gain),
-        WB_ANCHOR,
-        WB_ANCHOR,
-        WB_ANCHOR * float(blue_gain),
-    )
-
 # Standard sRGB -> CIE XYZ (D65) matrix used in Brooks et al., CVPR 2019.
 SRGB_TO_XYZ = (
     (0.4124564, 0.3575761, 0.1804375),
@@ -48,6 +30,19 @@ CANON_EOS_5D4_XYZ2CAM = (
     (-0.4436, 1.2204, 0.2513),
     (-0.0952, 0.2496, 0.6348),
 )
+
+
+def anchored_white_balance(
+    red_gain: float | torch.Tensor,
+    blue_gain: float | torch.Tensor,
+) -> tuple[float, float, float, float] | torch.Tensor:
+    """Construct brightness-anchored 4-channel RGGB white balance WB_ANCHOR * (wb_R, 1, 1, wb_B)."""
+    if isinstance(red_gain, torch.Tensor) or isinstance(blue_gain, torch.Tensor):
+        red_t = torch.as_tensor(red_gain)
+        blue_t = torch.as_tensor(blue_gain, device=red_t.device, dtype=red_t.dtype)
+        ones = torch.ones_like(red_t)
+        return torch.stack((red_t * WB_ANCHOR, ones * WB_ANCHOR, ones * WB_ANCHOR, blue_t * WB_ANCHOR), dim=-1)
+    return (WB_ANCHOR * float(red_gain), WB_ANCHOR, WB_ANCHOR, WB_ANCHOR * float(blue_gain))
 
 
 def make_rgb2cam(
@@ -75,12 +70,12 @@ def canon_rgb2cam(
 def sample_rgb_gain(
     seed: int,
     *,
-    mean: float = 0.8,
-    std: float = 0.1,
-    min_inv_gain: float = 0.4,
-    max_inv_gain: float = 1.2,
+    mean: float = 0.75,
+    std: float = 0.25,
+    min_inv_gain: float = 0.15,
+    max_inv_gain: float = 1.25,
 ) -> float:
-    """Sample Unprocessing global brightening gain 1 / N(0.8, 0.1) with safe clamping."""
+    """Sample Unprocessing global brightening gain 1 / N(mean, std) with safe clamping."""
     rng = np.random.default_rng(seed)
     inv_gain = float(np.clip(rng.normal(mean, std), min_inv_gain, max_inv_gain))
     return 1.0 / inv_gain
@@ -152,12 +147,10 @@ def unprocess_to_sensor_rgb(
     if srgb.ndim != 4 or srgb.shape[1] != 3:
         raise ValueError("srgb input must be NCHW RGB")
     matrix = canon_rgb2cam(device=srgb.device, dtype=srgb.dtype) if rgb2cam is None else rgb2cam
-    linear = inverse_smoothstep(srgb)
-    linear = gamma_expansion(linear)
+    linear = gamma_expansion(inverse_smoothstep(srgb))
     camera_rgb = apply_ccm(linear, matrix)
     camera_rgb = safe_invert_gains(camera_rgb, rgb_gain=rgb_gain, red_gain=red_gain, blue_gain=blue_gain)
-    signal_range = white_level - black_level
-    return camera_rgb.clamp(0.0, 1.0) * signal_range + black_level
+    return camera_rgb.clamp(0.0, 1.0) * (white_level - black_level) + black_level
 
 
 def sample_bayer(sensor_rgb: torch.Tensor) -> torch.Tensor:
@@ -180,7 +173,7 @@ def pack_student(
     black_level: float = BLACK_LEVEL,
     white_level: float = WHITE_LEVEL,
 ) -> torch.Tensor:
-    """Black subtraction, level normalization and WB scaling; preserve negatives."""
+    """Black subtraction, level normalization, and WB scaling; preserves negatives."""
     normalized = (noisy_bayer_dn - black_level) / (white_level - black_level)
     packed = torch.stack(
         (

@@ -4,28 +4,42 @@ seed: 42
 coco_root: /homes/rongjie/datasets/coco
 superpoint_repo: third_party/SuperPointPretrainedNetwork
 eld_calibration: third_party/ELD/camera_params/release/CanonEOS5D4_params.npy
-validation_manifest: manifests/coco_val2017_seed2027.json
-validation_cache: outputs/validation_cache_unprocessing
-baseline_summary: outputs/baseline_unprocessing/summary.json
-output: outputs/smoke_unprocessing
+validation_manifest: manifests/coco_val2017_seed2027_sym.json
+output: outputs/smoke_v4
 batch_pairs: 4
 accumulation: 4
 weight_decay: 0.0001
 gradient_clip: 5.0
-log_interval: 20
-validation_interval: 300
-validation_images: 32
-diagnostic_interval: 100
-diagnostic_images: 16
-checkpoint_interval: 100
-probe_interval: 300
+bn_momentum: 0.01
+s2_skip_mode: dual
+appearance_noop_prob: 0.40
+ratio_tie_prob: 1.0
+hdr_prob: 0.30
+hdr_glare_cap: 2.5
+student_soft_knee: 0.35
+wb_random_prob: 0.35
+wb_red_range: [1.10, 2.60]
+wb_blue_range: [1.10, 4.00]
+gray_grad_weight: 2.0
+gray_min_ratio_weight: 0.2
+log_interval: 5
+validation_interval: 10
+validation_images: 8
+validation_threshold: 0.0005
+validation_lowe_ratio: 0.9
+checkpoint_interval: 5
 schedule:
-  updates: 600
-  detection_updates: 300
-  matching_ramp: 100
+  updates: 20
+  detection_updates: 6
+  descriptor_warmup: 2
+  matching_ramp: 4
+  matching_weight_max: 0.8
+  gray_weight_initial: 0.1
+  gray_weight_final: 2.5
+  gray_warmup: 4
   lr_initial: 0.000003
   lr_peak: 0.0003
   lr_min: 0.000003
-  lr_warmup: 20
-  ratio_start: 30
-  ratio_end: 240
+  lr_warmup: 2
+  ratio_start: 2
+  ratio_end: 12

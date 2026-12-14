@@ -1,4 +1,4 @@
-"""Fixed COCO homography, repeatability and mutual-neighbor metrics."""
+"""Homography, repeatability, mutual-nearest + Lowe ratio, and paired bootstrap metrics."""
 
 from __future__ import annotations
 
@@ -45,11 +45,6 @@ def warp_points(points: np.ndarray, homography: np.ndarray) -> np.ndarray:
     return cv2.perspectiveTransform(points.astype(np.float32)[None], homography.astype(np.float64))[0]
 
 
-def auc_at(errors: np.ndarray, threshold: float) -> float:
-    """Integral of the empirical corner-error recall curve over [0,T], divided by T."""
-    return float(np.maximum(0, 1 - errors / threshold).mean())
-
-
 def _visible(points: np.ndarray, mask: np.ndarray) -> np.ndarray:
     height, width = mask.shape
     x, y = points[:, 0], points[:, 1]
@@ -84,26 +79,82 @@ def pair_metrics(
     if len(matched_a) >= 4:
         cv2.setRNGSeed(ransac_seed)
         estimated, _ = cv2.findHomography(
-            matched_a, matched_b, cv2.USAC_MAGSAC, ransacReprojThreshold=reprojection_threshold,
-            maxIters=10000, confidence=0.999,
+            matched_a,
+            matched_b,
+            cv2.USAC_MAGSAC,
+            ransacReprojThreshold=reprojection_threshold,
+            maxIters=10000,
+            confidence=0.999,
         )
     height, width = valid_a.shape
     corners = np.array([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], np.float32)
-    corner_error = float("inf") if estimated is None else float(np.linalg.norm(
-        warp_points(corners, estimated) - warp_points(corners, homography), axis=1).mean())
+    corner_error = (
+        float("inf")
+        if estimated is None
+        else float(np.linalg.norm(warp_points(corners, estimated) - warp_points(corners, homography), axis=1).mean())
+    )
 
     a_warp = warp_points(points_a, homography)
     b_warp = warp_points(points_b, np.linalg.inv(homography))
     visible_a = _visible(a_warp, valid_b) & _visible(points_a, valid_a)
     visible_b = _visible(b_warp, valid_a) & _visible(points_b, valid_b)
-    nearest_a = np.linalg.norm(a_warp[visible_a, None] - points_b[None], axis=2).min(axis=1) if len(points_b) and visible_a.any() else np.empty(0)
-    nearest_b = np.linalg.norm(b_warp[visible_b, None] - points_a[None], axis=2).min(axis=1) if len(points_a) and visible_b.any() else np.empty(0)
+    nearest_a = (
+        np.linalg.norm(a_warp[visible_a, None] - points_b[None], axis=2).min(axis=1)
+        if len(points_b) and visible_a.any()
+        else np.empty(0)
+    )
+    nearest_b = (
+        np.linalg.norm(b_warp[visible_b, None] - points_a[None], axis=2).min(axis=1)
+        if len(points_a) and visible_b.any()
+        else np.empty(0)
+    )
     repeat_a = float((nearest_a <= reprojection_threshold).mean()) if len(nearest_a) else 0.0
     repeat_b = float((nearest_b <= reprojection_threshold).mean()) if len(nearest_b) else 0.0
     repeatability = (repeat_a + repeat_b) / 2
-    localization = np.concatenate((nearest_a[nearest_a <= reprojection_threshold], nearest_b[nearest_b <= reprojection_threshold]))
-    return {"corner_error": corner_error, "h_auc_1": max(0.0, 1 - corner_error / 1),
-            "h_auc_3": max(0.0, 1 - corner_error / 3), "h_auc_5": max(0.0, 1 - corner_error / 5),
-            "repeatability": repeatability, "localization_error": float(localization.mean()) if len(localization) else float("nan"),
-            "match_precision": precision, "correct_matches": true_matches,
-            "detected_a": len(points_a), "detected_b": len(points_b), "matches": len(error)}
+    localization = np.concatenate((
+        nearest_a[nearest_a <= reprojection_threshold],
+        nearest_b[nearest_b <= reprojection_threshold],
+    ))
+    return {
+        "corner_error": corner_error,
+        "h_auc_1": max(0.0, 1 - corner_error / 1),
+        "h_auc_3": max(0.0, 1 - corner_error / 3),
+        "h_auc_5": max(0.0, 1 - corner_error / 5),
+        "repeatability": repeatability,
+        "localization_error": float(localization.mean()) if len(localization) else float("nan"),
+        "match_precision": precision,
+        "correct_matches": true_matches,
+        "detected_a": len(points_a),
+        "detected_b": len(points_b),
+        "matches": len(error),
+    }
+
+
+def paired_bootstrap(
+    values_a: np.ndarray,
+    values_b: np.ndarray,
+    *,
+    repeats: int = 5000,
+    seed: int = 20261007,
+) -> dict[str, float | list[float] | int | None]:
+    """Paired bootstrap 95% confidence interval for mean(values_a) - mean(values_b)."""
+    a = np.asarray(values_a, dtype=np.float64)
+    b = np.asarray(values_b, dtype=np.float64)
+    if a.shape != b.shape or a.ndim != 1 or len(a) == 0:
+        raise ValueError("paired_bootstrap requires non-empty 1D arrays of equal length")
+    n = len(a)
+    draws = np.random.default_rng(seed).multinomial(n, np.full(n, 1.0 / n), size=repeats)
+    fin_a, fin_b = np.isfinite(a), np.isfinite(b)
+    den_a = draws @ fin_a.astype(np.float64)
+    den_b = draws @ fin_b.astype(np.float64)
+    mean_a = np.divide(draws @ np.where(fin_a, a, 0.0), den_a, out=np.full(repeats, np.nan), where=den_a > 0)
+    mean_b = np.divide(draws @ np.where(fin_b, b, 0.0), den_b, out=np.full(repeats, np.nan), where=den_b > 0)
+    diffs = mean_a - mean_b
+    diffs = diffs[np.isfinite(diffs)]
+    point_a = float(np.mean(a[fin_a])) if fin_a.any() else None
+    point_b = float(np.mean(b[fin_b])) if fin_b.any() else None
+    return {
+        "delta": None if point_a is None or point_b is None else point_a - point_b,
+        "ci95": np.quantile(diffs, (0.025, 0.975)).tolist() if len(diffs) else [None, None],
+        "valid_resamples": int(len(diffs)),
+    }

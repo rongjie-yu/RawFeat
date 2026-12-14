@@ -7,11 +7,8 @@ PyYAML==6.0.3
 albumentations==2.0.8
 kornia==0.8.2
 scipy==1.16.2
-colour-science==0.4.7
-colour-demosaicing==0.2.6
+rawpy==0.27.0
 tensorboard==2.20.0
-thop==0.1.1.post2209072238
 pytest==8.4.2
-matplotlib==3.11.0
 onnx==1.22.0
 onnxruntime==1.27.0

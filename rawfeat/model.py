@@ -1,12 +1,24 @@
-"""The specified three-stage RepVGG student and training-only gray head."""
+"""Three-stage RepVGG student network, deployment fusion, and universal checkpoint loading."""
 
 from __future__ import annotations
 
 import copy
+from pathlib import Path
+from typing import Any
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+
+DEPLOYMENT_FORMAT = "rawfeat.deployment.v1"
+
+
+def configure_fp32() -> None:
+    """Enforce strict FP32 execution (no TF32) for training, export, and evaluation."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    torch.set_float32_matmul_precision("highest")
 
 
 class RepVGGBlock(nn.Module):
@@ -16,7 +28,7 @@ class RepVGGBlock(nn.Module):
         out_channels: int,
         stride: int = 1,
         deploy: bool = False,
-        bn_momentum: float = 0.1,
+        bn_momentum: float = 0.01,
     ):
         super().__init__()
         self.in_channels = in_channels
@@ -36,7 +48,8 @@ class RepVGGBlock(nn.Module):
             )
             self.identity = (
                 nn.BatchNorm2d(in_channels, eps=1e-5, momentum=bn_momentum)
-                if in_channels == out_channels and stride == 1 else None
+                if in_channels == out_channels and stride == 1
+                else None
             )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -80,14 +93,14 @@ class RepVGGBlock(nn.Module):
 
 
 class RawFeatureExtractor(nn.Module):
-    """Input [N,4,H/2,W/2]; outputs detector and descriptor grids at H/8."""
+    """Input [N, 4, H/2, W/2]; outputs 65-ch detector logits and 128-ch unit descriptors at H/8."""
 
     def __init__(
         self,
         auxiliary: bool = True,
         deploy: bool = False,
-        bn_momentum: float = 0.1,
-        s2_skip_mode: str = "none",
+        bn_momentum: float = 0.01,
+        s2_skip_mode: str = "dual",
     ):
         super().__init__()
         if s2_skip_mode not in ("none", "dual"):
@@ -108,8 +121,14 @@ class RawFeatureExtractor(nn.Module):
             RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
             RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
         )
-        self.detector = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum), nn.Conv2d(128, 65, 1))
-        self.descriptor = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum), nn.Conv2d(128, 128, 1))
+        self.detector = nn.Sequential(
+            RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum),
+            nn.Conv2d(128, 65, 1),
+        )
+        self.descriptor = nn.Sequential(
+            RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum),
+            nn.Conv2d(128, 128, 1),
+        )
         if s2_skip_mode == "dual":
             if deploy:
                 self.detector_skip: nn.Module = nn.Conv2d(48 * 4, 96, kernel_size=1, stride=1, padding=0, bias=True)
@@ -196,3 +215,48 @@ class RawFeatureExtractor(nn.Module):
                     fused.bias.data.copy_(bias)
                     setattr(model, attr, fused)
         return model
+
+
+def infer_s2_skip_mode(stored: dict[str, Any]) -> str:
+    """Resolve s2_skip_mode from checkpoint config, deployment metadata, or state_dict keys."""
+    cfg = stored.get("config")
+    if isinstance(cfg, dict) and "s2_skip_mode" in cfg:
+        return str(cfg["s2_skip_mode"])
+    meta = stored.get("metadata")
+    if isinstance(meta, dict) and "s2_skip_mode" in meta:
+        return str(meta["s2_skip_mode"])
+    state_dict = stored.get("student") if isinstance(stored.get("student"), dict) else stored
+    if isinstance(state_dict, dict) and any(k.startswith("detector_skip.") for k in state_dict):
+        return "dual"
+    return "none"
+
+
+def load_model(
+    path: str | Path,
+    device: torch.device | str = "cpu",
+    *,
+    deploy: bool = False,
+) -> RawFeatureExtractor:
+    """Load any RawFeat training checkpoint (v1-v4) or fused deployment artifact with strict=True."""
+    ckpt_path = Path(path)
+    stored = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    if not isinstance(stored, dict):
+        raise RuntimeError(f"not a valid RawFeat checkpoint: {ckpt_path}")
+
+    s2_skip_mode = infer_s2_skip_mode(stored)
+    state_dict = stored["student"] if "student" in stored else stored
+    is_deployed = stored.get("format") == DEPLOYMENT_FORMAT or any(
+        k.endswith(".fused.weight") for k in state_dict
+    )
+    if is_deployed:
+        model = RawFeatureExtractor(auxiliary=False, deploy=True, s2_skip_mode=s2_skip_mode)
+        model.load_state_dict(state_dict, strict=True)
+        return model.eval().to(device)
+
+    has_gray = any(k.startswith("gray_") for k in state_dict)
+    model = RawFeatureExtractor(auxiliary=has_gray, deploy=False, s2_skip_mode=s2_skip_mode)
+    model.load_state_dict(state_dict, strict=True)
+    model.eval()
+    if deploy:
+        model = model.deploy_copy()
+    return model.eval().to(device)
