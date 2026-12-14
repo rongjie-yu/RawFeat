@@ -82,8 +82,17 @@ class RepVGGBlock(nn.Module):
 class RawFeatureExtractor(nn.Module):
     """Input [N,4,H/2,W/2]; outputs detector and descriptor grids at H/8."""
 
-    def __init__(self, auxiliary: bool = True, deploy: bool = False, bn_momentum: float = 0.1):
+    def __init__(
+        self,
+        auxiliary: bool = True,
+        deploy: bool = False,
+        bn_momentum: float = 0.1,
+        s2_skip_mode: str = "none",
+    ):
         super().__init__()
+        if s2_skip_mode not in ("none", "dual"):
+            raise ValueError(f"unsupported s2_skip_mode: {s2_skip_mode!r}")
+        self.s2_skip_mode = s2_skip_mode
         self.stage1 = nn.Sequential(
             RepVGGBlock(4, 24, deploy=deploy, bn_momentum=bn_momentum),
             RepVGGBlock(24, 24, deploy=deploy, bn_momentum=bn_momentum),
@@ -101,6 +110,19 @@ class RawFeatureExtractor(nn.Module):
         )
         self.detector = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum), nn.Conv2d(128, 65, 1))
         self.descriptor = nn.Sequential(RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum), nn.Conv2d(128, 128, 1))
+        if s2_skip_mode == "dual":
+            if deploy:
+                self.detector_skip: nn.Module = nn.Conv2d(48 * 4, 96, kernel_size=1, stride=1, padding=0, bias=True)
+                self.descriptor_skip: nn.Module = nn.Conv2d(48 * 4, 96, kernel_size=1, stride=1, padding=0, bias=True)
+            else:
+                self.detector_skip = nn.Sequential(
+                    nn.Conv2d(48 * 4, 96, kernel_size=1, stride=1, padding=0, bias=False),
+                    nn.BatchNorm2d(96, eps=1e-5, momentum=bn_momentum),
+                )
+                self.descriptor_skip = nn.Sequential(
+                    nn.Conv2d(48 * 4, 96, kernel_size=1, stride=1, padding=0, bias=False),
+                    nn.BatchNorm2d(96, eps=1e-5, momentum=bn_momentum),
+                )
         self.auxiliary = auxiliary
         if auxiliary:
             self.gray_reduce = nn.Conv2d(48, 24, 1)
@@ -124,14 +146,26 @@ class RawFeatureExtractor(nn.Module):
         for layer in final_layers:
             nn.init.xavier_normal_(layer.weight, gain=0.1)
             nn.init.zeros_(layer.bias)
+        if self.s2_skip_mode == "dual":
+            with torch.no_grad():
+                assert isinstance(self.detector_skip, nn.Sequential)
+                assert isinstance(self.descriptor_skip, nn.Sequential)
+                self.detector_skip[1].weight.fill_(0.1)
+                self.descriptor_skip[1].weight.fill_(0.1)
 
     def forward(self, packed: torch.Tensor, *, compute_descriptors: bool = True) -> dict[str, torch.Tensor]:
         s1 = self.stage1(packed)
         s2 = self.stage2(s1)
         s3 = self.stage3(s2)
-        result = {"logits": self.detector(s3)}
+        if self.s2_skip_mode == "dual":
+            s2_folded = F.pixel_unshuffle(s2, 2)
+            det_in = s3 + self.detector_skip(s2_folded)
+        else:
+            det_in = s3
+        result = {"logits": self.detector(det_in)}
         if compute_descriptors:
-            result["descriptors"] = F.normalize(self.descriptor(s3), dim=1)
+            desc_in = (s3 + self.descriptor_skip(s2_folded)) if self.s2_skip_mode == "dual" else s3
+            result["descriptors"] = F.normalize(self.descriptor(desc_in), dim=1)
         if self.auxiliary:
             reduced = F.interpolate(self.gray_reduce(s2), size=s1.shape[-2:], mode="bilinear", align_corners=False)
             result["gray"] = F.pixel_shuffle(self.gray_output(self.gray_conv(torch.cat((s1, reduced), dim=1))), 2)
@@ -145,4 +179,20 @@ class RawFeatureExtractor(nn.Module):
         for module in model.modules():
             if isinstance(module, RepVGGBlock):
                 module.switch_to_deploy()
+        if model.s2_skip_mode == "dual":
+            for attr in ("detector_skip", "descriptor_skip"):
+                skip_mod = getattr(model, attr)
+                if isinstance(skip_mod, nn.Sequential):
+                    weight, bias = RepVGGBlock._fuse_conv_bn(skip_mod)
+                    fused = nn.Conv2d(
+                        skip_mod[0].in_channels,
+                        skip_mod[0].out_channels,
+                        kernel_size=1,
+                        stride=1,
+                        padding=0,
+                        bias=True,
+                    ).to(device=weight.device, dtype=weight.dtype)
+                    fused.weight.data.copy_(weight)
+                    fused.bias.data.copy_(bias)
+                    setattr(model, attr, fused)
         return model

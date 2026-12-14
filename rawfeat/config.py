@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,21 @@ OPTIONAL_FIELDS = {
     "geometry_preset",
     "independent_rgb_gain",
     "appearance_noop_prob",
+    "joint_high_noise_prob",
+    "joint_high_noise_min",
+    "ratio_tie_prob",
+    "input_contract",
+    "eld_black_level_fix",
+    "hdr_prob",
+    "hdr_glare_cap",
+    "student_soft_knee",
+    "wb_random_prob",
+    "wb_red_range",
+    "wb_blue_range",
+    "s2_skip_mode",
+    "validation_input_contract",
+    "validation_threshold",
+    "validation_lowe_ratio",
 }
 OPTIONAL_DEFAULTS: dict[str, Any] = {
     "validation_manifest": None,
@@ -54,6 +70,21 @@ OPTIONAL_DEFAULTS: dict[str, Any] = {
     "geometry_preset": "v2",
     "independent_rgb_gain": False,
     "appearance_noop_prob": 0.70,
+    "joint_high_noise_prob": 0.0,
+    "joint_high_noise_min": 32.0,
+    "ratio_tie_prob": 0.0,
+    "input_contract": "none",
+    "eld_black_level_fix": False,
+    "hdr_prob": 0.0,
+    "hdr_glare_cap": 0.0,
+    "student_soft_knee": 1.0,
+    "wb_random_prob": 0.0,
+    "wb_red_range": [1.10, 2.60],
+    "wb_blue_range": [1.10, 4.00],
+    "s2_skip_mode": "none",
+    "validation_input_contract": None,
+    "validation_threshold": 0.005,
+    "validation_lowe_ratio": None,
 }
 SCHEDULE_FIELDS = {
     "updates",
@@ -69,6 +100,7 @@ SCHEDULE_FIELDS = {
 OPTIONAL_SCHEDULE_DEFAULTS: dict[str, Any] = {
     "descriptor_warmup": 0,
     "matching_weight_max": 1.0,
+    "desc_distill_weight_max": 0.0,
     "gray_weight_initial": 10.0,
     "gray_weight_final": 10.0,
     "gray_warmup": 0,
@@ -98,6 +130,65 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("geometry_preset must be 'v2' or 'v3b'")
     if not (0.0 <= float(config["appearance_noop_prob"]) <= 1.0):
         raise ValueError("appearance_noop_prob must lie in [0, 1]")
+    if not (0.0 <= float(config["joint_high_noise_prob"]) <= 1.0):
+        raise ValueError("joint_high_noise_prob must lie in [0, 1]")
+    if not (1.0 <= float(config["joint_high_noise_min"]) < 100.0):
+        raise ValueError("joint_high_noise_min must lie in [1, 100)")
+    if not (0.0 <= float(config["ratio_tie_prob"]) <= 1.0):
+        raise ValueError("ratio_tie_prob must lie in [0, 1]")
+    if float(config["ratio_tie_prob"]) > 0.0 and float(config["joint_high_noise_prob"]) > 0.0:
+        raise ValueError("ratio_tie_prob and joint_high_noise_prob are mutually exclusive")
+    if config["input_contract"] not in ("none", "v1"):
+        raise ValueError("input_contract must be 'none' or 'v1'")
+    if not isinstance(config["eld_black_level_fix"], bool):
+        raise ValueError("eld_black_level_fix must be a boolean")
+    if config["eld_black_level_fix"] and config["input_contract"] != "none":
+        raise ValueError("eld_black_level_fix and input_contract cannot both be active")
+    if not (0.0 <= float(config["hdr_prob"]) <= 1.0):
+        raise ValueError("hdr_prob must lie in [0, 1]")
+    hdr_glare_cap = float(config["hdr_glare_cap"])
+    if isinstance(config["hdr_glare_cap"], bool) or not (math.isfinite(hdr_glare_cap) and hdr_glare_cap >= 0.0):
+        raise ValueError("hdr_glare_cap must be finite and >= 0")
+    config["hdr_glare_cap"] = hdr_glare_cap
+    if not (0.0 < float(config["student_soft_knee"]) <= 1.0):
+        raise ValueError("student_soft_knee must lie in (0, 1]")
+    if not (0.0 <= float(config["wb_random_prob"]) <= 1.0):
+        raise ValueError("wb_random_prob must lie in [0, 1]")
+    for range_key in ("wb_red_range", "wb_blue_range"):
+        rng_val = config[range_key]
+        if (
+            not isinstance(rng_val, (list, tuple))
+            or len(rng_val) != 2
+            or not (0.0 < float(rng_val[0]) <= float(rng_val[1]))
+        ):
+            raise ValueError(f"{range_key} must be [low, high] with 0 < low <= high")
+        config[range_key] = [float(rng_val[0]), float(rng_val[1])]
+    if config["s2_skip_mode"] not in ("none", "dual"):
+        raise ValueError("s2_skip_mode must be 'none' or 'dual'")
+    if float(config["hdr_prob"]) > 0.0 and not config["eld_black_level_fix"]:
+        raise ValueError("hdr_prob > 0 requires eld_black_level_fix=True")
+    if hdr_glare_cap > 0.0 and not (
+        float(config["hdr_prob"]) > 0.0
+        and float(config["student_soft_knee"]) < 1.0
+        and config["input_contract"] == "none"
+    ):
+        raise ValueError("hdr_glare_cap > 0 requires hdr_prob > 0, student_soft_knee < 1, and input_contract='none'")
+    if (
+        float(config["hdr_prob"]) > 0.0
+        or float(config["student_soft_knee"]) < 1.0
+        or float(config["wb_random_prob"]) > 0.0
+    ) and config["input_contract"] != "none":
+        raise ValueError("hdr_prob, student_soft_knee, and wb_random_prob require input_contract='none'")
+    if config["validation_input_contract"] not in (None, "none", "v1"):
+        raise ValueError("validation_input_contract must be None, 'none', or 'v1'")
+    if isinstance(config["validation_threshold"], bool) or not math.isfinite(float(config["validation_threshold"])):
+        raise ValueError("validation_threshold must be a finite float")
+    config["validation_threshold"] = float(config["validation_threshold"])
+    val_lowe = config["validation_lowe_ratio"]
+    if val_lowe is not None:
+        if isinstance(val_lowe, bool) or not (math.isfinite(float(val_lowe)) and 0.0 < float(val_lowe) <= 1.0):
+            raise ValueError("validation_lowe_ratio must be None or lie in (0, 1]")
+        config["validation_lowe_ratio"] = float(val_lowe)
 
     schedule = config["schedule"]
     allowed_schedule = SCHEDULE_FIELDS | set(OPTIONAL_SCHEDULE_DEFAULTS)
@@ -129,6 +220,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("learning rates must satisfy 0 < lr_initial, lr_min <= lr_peak")
     if float(schedule["matching_weight_max"]) <= 0:
         raise ValueError("schedule.matching_weight_max must be positive")
+    if not float(schedule["desc_distill_weight_max"]) >= 0:
+        raise ValueError("schedule.desc_distill_weight_max must be non-negative")
     if float(schedule["gray_weight_initial"]) < 0 or float(schedule["gray_weight_final"]) < 0:
         raise ValueError("schedule gray weights must be non-negative")
     if not isinstance(schedule["gray_warmup"], int) or schedule["gray_warmup"] < 0:

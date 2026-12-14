@@ -1,0 +1,116 @@
+{
+  "format": "rawfeat.onnx.v1",
+  "source_checkpoint": "/homes/rongjie/projects/RawFeat/outputs/formal_v4_100k/checkpoint_step_100000_bnrecal.pt",
+  "source_checkpoint_sha256": "d3e0811f3e253ec92515a77cc4b99cf1c6752d31f659d7dc1e0c3ca0707d6170",
+  "source_kind": "training",
+  "source_step": 100000,
+  "structure": {
+    "repvgg_block_count": 11,
+    "expected_repvgg_block_count": 11,
+    "fused_block_count": 11,
+    "fused_block_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "branch_block_indices": [],
+    "gray_modules": [],
+    "s2_skip_mode": "dual",
+    "fused_s2_skips": [
+      "detector_skip",
+      "descriptor_skip"
+    ],
+    "residual_bn_count": 0,
+    "auxiliary": false,
+    "outputs": [
+      "logits",
+      "descriptors"
+    ],
+    "is_deployed": true
+  },
+  "onnx_path": "/homes/rongjie/projects/RawFeat/outputs/deployment/v4/step100000_bnrecal/deployment.onnx",
+  "onnx_sha256": "befeb5cfeb13a192a3d8a9c6c8721f47280aa2868bf79f52d813ec77dca28bde",
+  "opset": 17,
+  "precision": "FP32",
+  "fused": true,
+  "gray_removed": true,
+  "auxiliary": false,
+  "inputs": [
+    {
+      "name": "packed",
+      "shape": [
+        1,
+        4,
+        240,
+        320
+      ],
+      "layout": "NCHW",
+      "spatial_unit": "packed Bayer"
+    }
+  ],
+  "outputs": [
+    {
+      "name": "logits",
+      "channels": 65,
+      "spatial_scale": "packed / 4"
+    },
+    {
+      "name": "descriptors",
+      "channels": 128,
+      "spatial_scale": "packed / 4"
+    }
+  ],
+  "dynamic_axes": {
+    "packed": {
+      "0": "batch",
+      "2": "packed_height",
+      "3": "packed_width"
+    },
+    "logits": {
+      "0": "batch",
+      "2": "grid_height",
+      "3": "grid_width"
+    },
+    "descriptors": {
+      "0": "batch",
+      "2": "grid_height",
+      "3": "grid_width"
+    }
+  },
+  "validation": {
+    "graph": {
+      "checked": true,
+      "node_count": 45,
+      "input_names": [
+        "packed"
+      ],
+      "output_names": [
+        "logits",
+        "descriptors"
+      ]
+    },
+    "runtime": {
+      "checked": true,
+      "available": true,
+      "providers": [
+        "CPUExecutionProvider"
+      ],
+      "max_abs": {
+        "logits": 6.67572021484375e-06,
+        "descriptors": 4.470348358154297e-07
+      },
+      "mean_abs": {
+        "logits": 9.35285299874522e-07,
+        "descriptors": 6.142015251953126e-08
+      }
+    }
+  }
+}

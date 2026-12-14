@@ -25,6 +25,10 @@ def _parser() -> argparse.ArgumentParser:
     cache.add_argument("--max-images", type=int, default=256)
     cache.add_argument("--device", default="cuda:0")
     cache.add_argument("--eld-calibration", default="third_party/ELD/camera_params/release/CanonEOS5D4_params.npy")
+    cache.add_argument("--geometry-preset", choices=("v2", "v3b"), default="v2")
+    cache.add_argument("--independent-rgb-gain", action="store_true")
+    cache.add_argument("--appearance-noop-prob", type=float, default=0.70)
+    cache.add_argument("--dark-raw", action="store_true")
 
     baseline = sub.add_parser("baseline")
     baseline.add_argument("--manifest", default="manifests/coco_val2017_seed2027.json")
@@ -33,6 +37,7 @@ def _parser() -> argparse.ArgumentParser:
     baseline.add_argument("--max-images", type=int, default=256)
     baseline.add_argument("--device", default="cuda:0")
     baseline.add_argument("--superpoint-repo", default="third_party/SuperPointPretrainedNetwork")
+    baseline.add_argument("--metrics-only", action="store_true", help="skip saving predictions and visualizations")
 
     validate = sub.add_parser("validate")
     validate.add_argument("--checkpoint", required=True)
@@ -42,6 +47,8 @@ def _parser() -> argparse.ArgumentParser:
     validate.add_argument("--baseline-summary")
     validate.add_argument("--max-images", type=int, default=256)
     validate.add_argument("--device", default="cuda:0")
+    validate.add_argument("--metrics-only", action="store_true", help="skip saving predictions and visualizations")
+    validate.add_argument("--input-contract", choices=("none", "v1"), default="none")
 
     training = sub.add_parser("train")
     training.add_argument("--config", required=True)
@@ -114,6 +121,7 @@ def _parser() -> argparse.ArgumentParser:
     hpatches_cache.add_argument("--device", default="cuda:0")
     hpatches_cache.add_argument("--sequences", nargs="+")
     hpatches_cache.add_argument("--force", action="store_true")
+    hpatches_cache.add_argument("--dark-raw", action="store_true")
 
     hpatches_evaluate = sub.add_parser("hpatches-evaluate")
     hpatches_evaluate.add_argument("--checkpoint", default="outputs/deployment/v1/step096000/deployment.pt")
@@ -254,8 +262,16 @@ def main() -> None:
         from .noise import CanonELD
         from .validation import cache_validation
 
-        generator = PairGenerator(CanonELD(args.eld_calibration), device)
-        report = cache_validation(args.manifest, args.coco_root, args.output, generator, max_images=args.max_images)
+        generator = PairGenerator(
+            CanonELD(args.eld_calibration), device,
+            geometry_preset=args.geometry_preset, appearance_noop_prob=args.appearance_noop_prob,
+            dark_raw=args.dark_raw,
+        )
+        report = cache_validation(
+            args.manifest, args.coco_root, args.output, generator,
+            max_images=args.max_images, independent_rgb_gain=args.independent_rgb_gain,
+            dark_raw=args.dark_raw,
+        )
     elif args.command == "baseline":
         from .teacher import load_teacher
         from .validation import evaluate
@@ -266,16 +282,18 @@ def main() -> None:
             args.output,
             teacher=load_teacher(args.superpoint_repo, device),
             max_images=args.max_images,
+            save_predictions=not args.metrics_only,
         )
     elif args.command == "diagnose":
         from pathlib import Path
         from .checkpoint import load_training_checkpoint
         from .diagnostics import diagnose_model
+        from .export import infer_s2_skip_mode
         from .model import RawFeatureExtractor
         from .teacher import load_teacher
 
         stored = load_training_checkpoint(args.checkpoint)
-        model = RawFeatureExtractor().to(device).eval()
+        model = RawFeatureExtractor(s2_skip_mode=infer_s2_skip_mode(stored)).to(device).eval()
         model.load_state_dict(stored["student"], strict=True)
         report = diagnose_model(
             model,
@@ -297,9 +315,10 @@ def main() -> None:
             device,
             sequence_names=args.sequences,
             force=args.force,
+            dark_raw=args.dark_raw,
         )
     elif args.command == "hpatches-evaluate":
-        from .export import DEPLOYMENT_FORMAT, load_export
+        from .export import DEPLOYMENT_FORMAT, infer_s2_skip_mode, load_export
         from .hpatches import evaluate_hpatches
         from .model import RawFeatureExtractor
         from .teacher import load_teacher
@@ -308,7 +327,7 @@ def main() -> None:
         if stored.get("format") == DEPLOYMENT_FORMAT:
             model = load_export(args.checkpoint, device)
         else:
-            model = RawFeatureExtractor().to(device).eval()
+            model = RawFeatureExtractor(s2_skip_mode=infer_s2_skip_mode(stored)).to(device).eval()
             model.load_state_dict(stored["student"], strict=True)
         superpoint = load_teacher(args.superpoint_repo, device)
         report = evaluate_hpatches(
@@ -327,12 +346,12 @@ def main() -> None:
         )
     elif args.command == "hpatches-deploy-smoke":
         from .checkpoint import load_training_checkpoint
-        from .export import load_export
+        from .export import infer_s2_skip_mode, load_export
         from .hpatches import compare_deployment_smoke
         from .model import RawFeatureExtractor
 
         stored = load_training_checkpoint(args.checkpoint)
-        training_model = RawFeatureExtractor().to(device).eval()
+        training_model = RawFeatureExtractor(s2_skip_mode=infer_s2_skip_mode(stored)).to(device).eval()
         training_model.load_state_dict(stored["student"], strict=True)
         deployment_model = load_export(args.deployment, device)
         report = compare_deployment_smoke(
@@ -351,13 +370,14 @@ def main() -> None:
         )
     elif args.command == "validate":
         from .checkpoint import load_training_checkpoint
+        from .export import infer_s2_skip_mode
         from .model import RawFeatureExtractor
         from .validation import evaluate
 
         stored = load_training_checkpoint(args.checkpoint)
         if stored["step"] <= stored["config"]["schedule"]["detection_updates"]:
             raise ValueError("Phase A validation uses diagnose; geometry is unavailable before matching")
-        model = RawFeatureExtractor().to(device).eval()
+        model = RawFeatureExtractor(s2_skip_mode=infer_s2_skip_mode(stored)).to(device).eval()
         model.load_state_dict(stored["student"], strict=True)
         report = evaluate(
             args.manifest,
@@ -366,6 +386,8 @@ def main() -> None:
             model=model,
             baseline_summary=args.baseline_summary,
             max_images=args.max_images,
+            save_predictions=not args.metrics_only,
+            input_contract=args.input_contract,
         )
     elif args.command == "export":
         from .export import export_checkpoint

@@ -49,6 +49,20 @@ def _atomic_torch_save(value: dict[str, Any], path: Path) -> None:
     temporary.replace(path)
 
 
+def infer_s2_skip_mode(stored: dict[str, Any]) -> str:
+    """Resolve s2_skip_mode from checkpoint config, deployment metadata, or state_dict keys."""
+    cfg = stored.get("config")
+    if isinstance(cfg, dict) and "s2_skip_mode" in cfg:
+        return str(cfg["s2_skip_mode"])
+    meta = stored.get("metadata")
+    if isinstance(meta, dict) and "s2_skip_mode" in meta:
+        return str(meta["s2_skip_mode"])
+    state_dict = stored.get("student")
+    if isinstance(state_dict, dict) and any(k.startswith("detector_skip.") for k in state_dict):
+        return "dual"
+    return "none"
+
+
 def deployment_structure(model: torch.nn.Module) -> dict[str, Any]:
     blocks = [module for module in model.modules() if isinstance(module, RepVGGBlock)]
     branch_names = ("conv3", "conv1", "identity")
@@ -66,6 +80,22 @@ def deployment_structure(model: torch.nn.Module) -> dict[str, Any]:
         name for name in ("gray_reduce", "gray_conv", "gray_output")
         if hasattr(model, name)
     ]
+    residual_bn_count = sum(1 for module in model.modules() if isinstance(module, torch.nn.BatchNorm2d))
+    s2_skip_mode = str(getattr(model, "s2_skip_mode", "none"))
+    if s2_skip_mode == "dual":
+        fused_skips = [
+            name for name in ("detector_skip", "descriptor_skip")
+            if hasattr(model, name)
+            and isinstance(getattr(model, name), torch.nn.Conv2d)
+            and getattr(model, name).bias is not None
+            and tuple(getattr(model, name).kernel_size) == (1, 1)
+            and getattr(model, name).in_channels == 192
+            and getattr(model, name).out_channels == 96
+        ]
+        skips_ok = len(fused_skips) == 2
+    else:
+        fused_skips = []
+        skips_ok = not hasattr(model, "detector_skip") and not hasattr(model, "descriptor_skip")
     return {
         "repvgg_block_count": len(blocks),
         "expected_repvgg_block_count": REPVGG_BLOCK_COUNT,
@@ -73,6 +103,9 @@ def deployment_structure(model: torch.nn.Module) -> dict[str, Any]:
         "fused_block_indices": fused_blocks,
         "branch_block_indices": branch_blocks,
         "gray_modules": gray_modules,
+        "s2_skip_mode": s2_skip_mode,
+        "fused_s2_skips": fused_skips,
+        "residual_bn_count": residual_bn_count,
         "auxiliary": bool(getattr(model, "auxiliary", False)),
         "outputs": list(DEPLOYMENT_OUTPUTS),
         "is_deployed": (
@@ -80,6 +113,8 @@ def deployment_structure(model: torch.nn.Module) -> dict[str, Any]:
             and len(fused_blocks) == REPVGG_BLOCK_COUNT
             and not branch_blocks
             and not gray_modules
+            and residual_bn_count == 0
+            and skips_ok
             and not bool(getattr(model, "auxiliary", False))
         ),
     }
@@ -179,7 +214,8 @@ def load_export(path: str | Path, device: torch.device | str = "cuda") -> RawFea
         raise RuntimeError(f"deployment metadata is incomplete: {missing}")
     if not metadata["fused"] or not metadata["gray_removed"] or metadata["auxiliary"]:
         raise RuntimeError("deployment metadata does not describe a fused gray-free model")
-    model = RawFeatureExtractor(auxiliary=False, deploy=True)
+    s2_skip_mode = infer_s2_skip_mode(stored)
+    model = RawFeatureExtractor(auxiliary=False, deploy=True, s2_skip_mode=s2_skip_mode)
     model.load_state_dict(stored["student"], strict=True)
     assert_deployment_structure(model)
     return model.eval().to(device)
@@ -620,7 +656,8 @@ def export_checkpoint(
     source = load_training_checkpoint(checkpoint_path)
     if source["step"] <= source["config"]["schedule"]["detection_updates"]:
         raise ValueError("export requires a B/C checkpoint with an active trained descriptor")
-    training = RawFeatureExtractor().eval()
+    s2_skip_mode = infer_s2_skip_mode(source)
+    training = RawFeatureExtractor(s2_skip_mode=s2_skip_mode).eval()
     training.load_state_dict(source["student"], strict=True)
     training = training.to(device)
     deployed = training.deploy_copy().eval().to(device)
@@ -643,6 +680,7 @@ def export_checkpoint(
         "gray_removed": True,
         "auxiliary": False,
         "gray_computed": False,
+        "s2_skip_mode": s2_skip_mode,
         "repvgg_block_count": structure["repvgg_block_count"],
         "fused_repvgg_block_count": structure["fused_block_count"],
         "outputs": list(DEPLOYMENT_OUTPUTS),

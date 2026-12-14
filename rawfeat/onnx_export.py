@@ -22,6 +22,7 @@ from .export import (
     DEPLOYMENT_FORMAT,
     DEPLOYMENT_OUTPUTS,
     assert_deployment_structure,
+    infer_s2_skip_mode,
     load_export,
 )
 from .model import RawFeatureExtractor
@@ -90,7 +91,8 @@ def load_deployment_model(
         model = load_export(checkpoint_path, target)
     else:
         stored = load_training_checkpoint(checkpoint_path)
-        model = RawFeatureExtractor().eval()
+        s2_skip_mode = infer_s2_skip_mode(stored)
+        model = RawFeatureExtractor(s2_skip_mode=s2_skip_mode).eval()
         model.load_state_dict(stored["student"], strict=True)
         model = model.to(target).eval().deploy_copy().to(target).eval()
     structure = assert_deployment_structure(model)

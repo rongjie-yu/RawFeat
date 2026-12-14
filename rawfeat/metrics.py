@@ -6,14 +6,36 @@ import cv2
 import numpy as np
 
 
-def mutual_nearest(descriptor_a: np.ndarray, descriptor_b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if len(descriptor_a) == 0 or len(descriptor_b) == 0:
+def mutual_nearest(
+    descriptor_a: np.ndarray,
+    descriptor_b: np.ndarray,
+    *,
+    lowe_ratio: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    if lowe_ratio is None:
+        if len(descriptor_a) == 0 or len(descriptor_b) == 0:
+            return np.empty(0, np.int64), np.empty(0, np.int64)
+        similarities = descriptor_a @ descriptor_b.T
+        a_to_b = similarities.argmax(axis=1)
+        b_to_a = similarities.argmax(axis=0)
+        a_index = np.arange(len(a_to_b))
+        keep = b_to_a[a_to_b] == a_index
+        return a_index[keep], a_to_b[keep]
+    ratio = float(lowe_ratio)
+    if not (np.isfinite(ratio) and 0.0 < ratio <= 1.0):
+        raise ValueError(f"lowe_ratio must lie in (0, 1], got {lowe_ratio!r}")
+    if len(descriptor_a) == 0 or len(descriptor_b) < 2:
         return np.empty(0, np.int64), np.empty(0, np.int64)
     similarities = descriptor_a @ descriptor_b.T
     a_to_b = similarities.argmax(axis=1)
     b_to_a = similarities.argmax(axis=0)
     a_index = np.arange(len(a_to_b))
-    keep = b_to_a[a_to_b] == a_index
+    s1 = similarities[a_index, a_to_b]
+    s2 = np.partition(similarities, -2, axis=1)[:, -2]
+    d1_sq = np.maximum(0.0, 2.0 - 2.0 * s1)
+    d2_sq = np.maximum(0.0, 2.0 - 2.0 * s2)
+    ratio_ok = d1_sq < (ratio ** 2) * d2_sq
+    keep = (b_to_a[a_to_b] == a_index) & ratio_ok
     return a_index[keep], a_to_b[keep]
 
 
@@ -48,10 +70,11 @@ def pair_metrics(
     *,
     reprojection_threshold: float = 3.0,
     ransac_seed: int = 2027,
+    lowe_ratio: float | None = None,
 ) -> dict[str, float | int]:
     points_a, points_b = feature_a["points"], feature_b["points"]
     descriptor_a, descriptor_b = feature_a["descriptors"], feature_b["descriptors"]
-    index_a, index_b = mutual_nearest(descriptor_a, descriptor_b)
+    index_a, index_b = mutual_nearest(descriptor_a, descriptor_b, lowe_ratio=lowe_ratio)
     matched_a, matched_b = points_a[index_a], points_b[index_b]
     error = np.linalg.norm(warp_points(matched_a, homography) - matched_b, axis=1)
     true_matches = int((error <= reprojection_threshold).sum())

@@ -1,0 +1,580 @@
+{
+  "version": "v4",
+  "published_date": "2026-12-14",
+  "preferred_checkpoint": "weights/v4/checkpoint_step_100000.pt",
+  "preferred_deployment_pytorch": "weights/v4/deployment_step_100000.pt",
+  "preferred_deployment_onnx": "weights/v4/deployment_step_100000.onnx",
+  "inference_contract": {
+    "input_contract": "v1",
+    "contract_spec_path": "weights/v4/contract_v1.json",
+    "contract_spec_sha256": "681640f36089bcd674abce04c9c34d3538acb34e5c40e710939e4e81f3d9fd23",
+    "primary_selection_protocol": {
+      "name": "deploy",
+      "threshold": 0.0005,
+      "max_points": 1024,
+      "lowe_ratio": 0.9,
+      "subpixel": "none",
+      "mutual_nearest": true
+    },
+    "precision": "FP32",
+    "tf32": false
+  },
+  "raw_synthesis": "unprocessing.canon5d4+eld_black_level_fix+hdr+wb_random",
+  "homography_estimator": "cv2.USAC_MAGSAC",
+  "weight_format": "Unfused full training checkpoints (rawfeat.checkpoint.v2, s2_skip_mode='dual') plus dual fused gray-free PyTorch (.pt) and ONNX (.onnx) deployment exports for preferred step100000 (raw EMA) and reference step100000_bnrecal, together with Contract V1 spec.",
+  "completed_training_updates": 100000,
+  "seed": 42,
+  "training_stages": {
+    "phase_a_detection_gray": 25000,
+    "phase_b1_frozen_descriptor_warmup": 3000,
+    "phase_b2_matching_ramp": 4000,
+    "phase_c_joint_cosine": 68000,
+    "bn_recalibration_pairs": 512
+  },
+  "key_v4_changes": {
+    "eld_black_level_fix": true,
+    "s2_skip_mode": "dual",
+    "hdr_prob": 0.3,
+    "hdr_glare_cap": 2.5,
+    "student_soft_knee": 0.35,
+    "wb_random_prob": 0.35,
+    "wb_red_range": [
+      1.1,
+      2.6
+    ],
+    "wb_blue_range": [
+      1.1,
+      4.0
+    ],
+    "input_contract_train": "none",
+    "validation_input_contract": "v1",
+    "validation_threshold": 0.0005,
+    "validation_lowe_ratio": 0.9,
+    "bn_momentum": 0.01,
+    "gray_loss_type": "v3",
+    "gray_weight": [
+      0.1,
+      2.5
+    ],
+    "matching_weight_max": 0.8,
+    "geometry_preset": "v3b"
+  },
+  "preferred_4benchmark_deploy_scores": {
+    "coco_v4n_sym": {
+      "noisy_mean_h_auc_5": 0.7379173420812003,
+      "clean_h_auc_5": 0.8922807018388993
+    },
+    "coco_v4n_hdr": {
+      "noisy_mean_h_auc_5": 0.6666866572992876,
+      "clean_h_auc_5": 0.8846182643726938
+    },
+    "coco_v4n_highwb": {
+      "noisy_mean_h_auc_5": 0.7242819464206697,
+      "clean_h_auc_5": 0.8926889388123525
+    },
+    "hpatches_v4n": {
+      "all": {
+        "noisy_mean_m5": 0.6452172787466948,
+        "clean_m5": 0.7224070290810072
+      },
+      "viewpoint": {
+        "noisy_mean_m5": 0.5964894029841585,
+        "clean_m5": 0.6552943573109172
+      },
+      "illumination": {
+        "noisy_mean_m5": 0.6956549045359872,
+        "clean_m5": 0.7918745314395218
+      }
+    }
+  },
+  "artifacts": [
+    {
+      "path": "weights/v4/checkpoint_step_100000_bnrecal.pt",
+      "role": "reference_final_512pair_bnrecal",
+      "step": 100000,
+      "phase": "C",
+      "sample_cursor": 1600000,
+      "sha256": "d3e0811f3e253ec92515a77cc4b99cf1c6752d31f659d7dc1e0c3ca0707d6170",
+      "size_bytes": 8726843,
+      "checkpoint_schema": "rawfeat.checkpoint.v2",
+      "s2_skip_mode": "dual",
+      "parameter_count_with_gray": 710597,
+      "strict_model_load": true,
+      "all_student_tensors_finite": true,
+      "benchmarks": {
+        "coco_v4n_sym": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.7337996725155972,
+            "clean_h_auc_5": 0.8908486066851773
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.7303409828036092,
+            "clean_h_auc_5": 0.8771868003648704
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.7217427709407639,
+            "clean_h_auc_5": 0.883131192839937
+          }
+        },
+        "coco_v4n_hdr": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.6671348665666303,
+            "clean_h_auc_5": 0.8845007281692236
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.6545518968859689,
+            "clean_h_auc_5": 0.8649114673025912
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.6486940759303979,
+            "clean_h_auc_5": 0.8758262347197165
+          }
+        },
+        "coco_v4n_highwb": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.7166809572582136,
+            "clean_h_auc_5": 0.8915798285277561
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.7073533877939917,
+            "clean_h_auc_5": 0.8787912178842813
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.7038380836497528,
+            "clean_h_auc_5": 0.8825558043783531
+          }
+        },
+        "hpatches_v4n": {
+          "deploy": {
+            "all": {
+              "noisy_mean_m5": 0.6438309470394559,
+              "clean_m5": 0.7251216237452524
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.5949327703138529,
+              "clean_m5": 0.6602864349292498
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.6944448492642027,
+              "clean_m5": 0.7922317314670791
+            }
+          },
+          "top1024": {
+            "all": {
+              "noisy_mean_m5": 0.6493311902819008,
+              "clean_m5": 0.7259806092211909
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.6020226097308983,
+              "clean_m5": 0.6623430046085587
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.6982997210276755,
+              "clean_m5": 0.7918511122412845
+            }
+          },
+          "default": {
+            "all": {
+              "noisy_mean_m5": 0.6472352713726716,
+              "clean_m5": 0.7321964197092017
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.6158437250145411,
+              "clean_m5": 0.6774696208258808
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.679728275497754,
+              "clean_m5": 0.7888434571498317
+            }
+          }
+        }
+      }
+    },
+    {
+      "path": "weights/v4/checkpoint_step_100000.pt",
+      "role": "preferred_final_step100000_raw",
+      "step": 100000,
+      "phase": "C",
+      "sample_cursor": 1600000,
+      "sha256": "f3b59fb3c97b604d7f4e0d2dd102f4523af6d52389ef271d83ee77e776156ea4",
+      "size_bytes": 8723051,
+      "checkpoint_schema": "rawfeat.checkpoint.v2",
+      "s2_skip_mode": "dual",
+      "parameter_count_with_gray": 710597,
+      "strict_model_load": true,
+      "all_student_tensors_finite": true,
+      "benchmarks": {
+        "coco_v4n_sym": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.7379173420812003,
+            "clean_h_auc_5": 0.8922807018388993
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.7309963504760526,
+            "clean_h_auc_5": 0.8781229031737898
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.7250262501742689,
+            "clean_h_auc_5": 0.8827218882041056
+          }
+        },
+        "coco_v4n_hdr": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.6666866572992876,
+            "clean_h_auc_5": 0.8846182643726938
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.6633495808695442,
+            "clean_h_auc_5": 0.8664895110647187
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.6486341907619501,
+            "clean_h_auc_5": 0.8762384841393218
+          }
+        },
+        "coco_v4n_highwb": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.7242819464206697,
+            "clean_h_auc_5": 0.8926889388123525
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.712837514206767,
+            "clean_h_auc_5": 0.880163298570551
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.7065526243671775,
+            "clean_h_auc_5": 0.882672584534157
+          }
+        },
+        "hpatches_v4n": {
+          "deploy": {
+            "all": {
+              "noisy_mean_m5": 0.6452172787466948,
+              "clean_m5": 0.7224070290810072
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.5964894029841585,
+              "clean_m5": 0.6552943573109172
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.6956549045359872,
+              "clean_m5": 0.7918745314395218
+            }
+          },
+          "top1024": {
+            "all": {
+              "noisy_mean_m5": 0.6504597741195866,
+              "clean_m5": 0.7254227696847302
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.6033329209149894,
+              "clean_m5": 0.6588827034073365
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.6992402011208361,
+              "clean_m5": 0.7942975751297512
+            }
+          },
+          "default": {
+            "all": {
+              "noisy_mean_m5": 0.6480826953351497,
+              "clean_m5": 0.7328732711770406
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.6183758241463517,
+              "clean_m5": 0.674194731682034
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.6788319128814496,
+              "clean_m5": 0.7936107067946795
+            }
+          }
+        }
+      }
+    },
+    {
+      "path": "weights/v4/checkpoint_step_080000_bnrecal.pt",
+      "role": "c_phase_coco_best_bnrecal",
+      "step": 80000,
+      "phase": "C",
+      "sample_cursor": 1280000,
+      "sha256": "da924be98e48ef240bf03266534d0ce18d893a2d5bd2a59f9ca4552b501c9b23",
+      "size_bytes": 2958091,
+      "checkpoint_schema": "rawfeat.checkpoint.v2",
+      "s2_skip_mode": "dual",
+      "parameter_count_with_gray": 710597,
+      "strict_model_load": true,
+      "all_student_tensors_finite": true,
+      "benchmarks": {
+        "coco_v4n_sym": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.7366100117040333,
+            "clean_h_auc_5": 0.8888653859030459
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.7334113314351999,
+            "clean_h_auc_5": 0.878675625193864
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.7197568631218748,
+            "clean_h_auc_5": 0.8851746365777217
+          }
+        },
+        "coco_v4n_hdr": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.6631845021515618,
+            "clean_h_auc_5": 0.8862101870414332
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.6578616726503241,
+            "clean_h_auc_5": 0.8675225671380754
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.6512621150189081,
+            "clean_h_auc_5": 0.8811549704289064
+          }
+        },
+        "coco_v4n_highwb": {
+          "deploy": {
+            "noisy_mean_h_auc_5": 0.7155745855870191,
+            "clean_h_auc_5": 0.8896747324266472
+          },
+          "top1024": {
+            "noisy_mean_h_auc_5": 0.7082378012430853,
+            "clean_h_auc_5": 0.8793250734219329
+          },
+          "default": {
+            "noisy_mean_h_auc_5": 0.6997503918642178,
+            "clean_h_auc_5": 0.8858035806682889
+          }
+        },
+        "hpatches_v4n": {
+          "deploy": {
+            "all": {
+              "noisy_mean_m5": 0.6444039816095911,
+              "clean_m5": 0.7204430747879986
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.5934373824596405,
+              "clean_m5": 0.6538149875806549
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.6971588824841015,
+              "clean_m5": 0.7894089896166531
+            }
+          },
+          "top1024": {
+            "all": {
+              "noisy_mean_m5": 0.6528619917600317,
+              "clean_m5": 0.7291170153432879
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.6055532130487894,
+              "clean_m5": 0.6657453524763302
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.7018307276190369,
+              "clean_m5": 0.7947122453283844
+            }
+          },
+          "default": {
+            "all": {
+              "noisy_mean_m5": 0.6465393588902623,
+              "clean_m5": 0.7338162790881149
+            },
+            "viewpoint": {
+              "noisy_mean_m5": 0.6188725286873721,
+              "clean_m5": 0.6735413702766774
+            },
+            "illumination": {
+              "noisy_mean_m5": 0.6751769550651833,
+              "clean_m5": 0.7962060969806553
+            }
+          }
+        }
+      }
+    },
+    {
+      "path": "weights/v4/checkpoint_step_080000.pt",
+      "role": "c_phase_coco_best_pre_bnrecal",
+      "step": 80000,
+      "phase": "C",
+      "sample_cursor": 1280000,
+      "sha256": "2a64bcf47a204516a88c167c312a8f5015865c6dd3943a0d69e66a6769e6421c",
+      "size_bytes": 8722731,
+      "checkpoint_schema": "rawfeat.checkpoint.v2",
+      "s2_skip_mode": "dual",
+      "parameter_count_with_gray": 710597,
+      "strict_model_load": true,
+      "all_student_tensors_finite": true,
+      "online_validation_deploy_h_auc_5": 0.7395112889271694
+    }
+  ],
+  "deployment_artifacts": [
+    {
+      "path": "weights/v4/deployment_step_100000.pt",
+      "role": "preferred_fused_deployment_pytorch",
+      "source_checkpoint": "weights/v4/checkpoint_step_100000.pt",
+      "source_step": 100000,
+      "format": "rawfeat.deployment.v1",
+      "sha256": "87271fe0129822de01d3d350afa477340504aeab6ae3b74f62cdf9560df0275a",
+      "size_bytes": 2542241,
+      "fused": true,
+      "gray_removed": true,
+      "s2_skip_mode": "dual",
+      "fused_s2_skips": [
+        "detector_skip",
+        "descriptor_skip"
+      ],
+      "repvgg_block_count": 11,
+      "residual_bn_count": 0,
+      "parameter_count": 632161,
+      "macs_batch1_480x640": 4210483200,
+      "macs_batch1_1104x1600": 24210278400,
+      "sample_max_abs_diff": {
+        "logits": 2.288818359375e-05,
+        "descriptors": 2.348795533180237e-06
+      },
+      "deploy_copy_max_abs_diff": {
+        "logits": 1.7642974853515625e-05,
+        "descriptors": 3.0677765607833862e-06
+      },
+      "reload_exact": true,
+      "strict_load_and_finite": true
+    },
+    {
+      "path": "weights/v4/deployment_step_100000.onnx",
+      "role": "preferred_fused_deployment_onnx",
+      "source_checkpoint": "weights/v4/checkpoint_step_100000.pt",
+      "source_step": 100000,
+      "format": "rawfeat.onnx.v1",
+      "opset": 17,
+      "sha256": "60502d2780471a36efc69f33037b463b38fae324fb65e66327c4c1de754c75d5",
+      "size_bytes": 2537810,
+      "node_count": 45,
+      "fused": true,
+      "gray_removed": true,
+      "s2_skip_mode": "dual",
+      "ort_max_abs_diff_480x640": {
+        "logits_max_abs": 1.3828277587890625e-05,
+        "descriptors_max_abs": 2.0712614059448242e-06
+      },
+      "ort_max_abs_diff_1104x1600": {
+        "logits_max_abs": 1.1444091796875e-05,
+        "descriptors_max_abs": 2.2388994693756104e-06
+      },
+      "ort_load_and_finite": true
+    },
+    {
+      "path": "weights/v4/deployment_step_100000_bnrecal.pt",
+      "role": "reference_bnrecal_fused_deployment_pytorch",
+      "source_checkpoint": "weights/v4/checkpoint_step_100000_bnrecal.pt",
+      "source_step": 100000,
+      "format": "rawfeat.deployment.v1",
+      "sha256": "99b80a027ffaeb00300e1293485ab217da0fe1ec44c53da6391f1fda94683707",
+      "size_bytes": 2542241,
+      "fused": true,
+      "gray_removed": true,
+      "s2_skip_mode": "dual",
+      "fused_s2_skips": [
+        "detector_skip",
+        "descriptor_skip"
+      ],
+      "repvgg_block_count": 11,
+      "residual_bn_count": 0,
+      "parameter_count": 632161,
+      "macs_batch1_480x640": 4210483200,
+      "macs_batch1_1104x1600": 24210278400,
+      "network_forward_median_ms_480x640_rtx5090_shared": 0.8910399973392487,
+      "network_forward_median_ms_1104x1600_rtx5090_shared": 2.0849759578704834,
+      "sample_max_abs_diff": {
+        "logits": 2.193450927734375e-05,
+        "descriptors": 2.7455389499664307e-06
+      },
+      "deploy_copy_max_abs_diff": {
+        "logits": 1.52587890625e-05,
+        "descriptors": 1.1846423149108887e-06
+      },
+      "reload_exact": true,
+      "strict_load_and_finite": true
+    },
+    {
+      "path": "weights/v4/deployment_step_100000_bnrecal.onnx",
+      "role": "reference_bnrecal_fused_deployment_onnx",
+      "source_checkpoint": "weights/v4/checkpoint_step_100000_bnrecal.pt",
+      "source_step": 100000,
+      "format": "rawfeat.onnx.v1",
+      "opset": 17,
+      "sha256": "befeb5cfeb13a192a3d8a9c6c8721f47280aa2868bf79f52d813ec77dca28bde",
+      "size_bytes": 2537810,
+      "node_count": 45,
+      "fused": true,
+      "gray_removed": true,
+      "s2_skip_mode": "dual",
+      "ort_max_abs_diff_480x640": {
+        "logits_max_abs": 1.33514404296875e-05,
+        "descriptors_max_abs": 8.717179298400879e-07
+      },
+      "ort_max_abs_diff_1104x1600": {
+        "logits_max_abs": 1.33514404296875e-05,
+        "descriptors_max_abs": 1.0728836059570312e-06
+      },
+      "ort_load_and_finite": true
+    },
+    {
+      "path": "weights/v4/contract_v1.json",
+      "role": "input_contract_v1_spec",
+      "sha256": "681640f36089bcd674abce04c9c34d3538acb34e5c40e710939e4e81f3d9fd23",
+      "size_bytes": 1560
+    }
+  ],
+  "full_training_export_validation_completed": true,
+  "source_run": "outputs/formal_v4_100k",
+  "evaluation_report": "outputs/v4_prep/formal_v4/report.md",
+  "evaluation_summary": "outputs/v4_prep/formal_v4/summary.json",
+  "analysis_report": "docs/formal_v4_training_and_evaluation_report_20261213.md",
+  "deployment_export_directory": "outputs/deployment/v4/step100000",
+  "evidence_hashes": {
+    "configs/formal_v4.yaml": "f426e2e1f0d03042910496fc319ea9c59b5eb2ca60dd7097ba73b05a6f49e246",
+    "outputs/v4_prep/formal_v4/summary.json": "8e843fdecb0ae76b900ea3b1215e4330a4344426553e18a47fc250044115c8d6",
+    "outputs/v4_prep/formal_v4/report.md": "e2b7ef4c5c1be36474352c8eb017c48708e110c7509b4e582f4c7db6b24309c8",
+    "outputs/deployment/v4/step100000_bnrecal/export_report.json": "4c2aa94157aa831dcfe666e1d84fff4fdfe83da623eb57c481a1ffa69680b78f",
+    "outputs/deployment/v4/step100000_bnrecal/metadata.json": "6bc6db66186f357232f44a4e8e0040411e54669561068cd27e1d4414141bb2bf",
+    "outputs/deployment/v4/step100000_bnrecal/deployment.onnx.metadata.json": "2d0f84164c84759545beacaa3634ceb3e6f50994d91da4cd5f35cf179310cafa",
+    "outputs/deployment/v4/step100000/export_report.json": "29bd122355a51f2186b0c8b305e1caf1d5234ce801413b96fb22859a488b423f",
+    "outputs/deployment/v4/step100000/metadata.json": "0d9dcc20e7cdb43b32c43c2c204e2b548746a429ffe69c4e6f593e62d722c774",
+    "outputs/deployment/v4/step100000/deployment.onnx.metadata.json": "8a97d68d92ef45af1406608b24914c2accbfad9152ac430d48ea23c0a0b969ea"
+  },
+  "reference_bnrecal_checkpoint": "weights/v4/checkpoint_step_100000_bnrecal.pt",
+  "reference_bnrecal_deployment_pytorch": "weights/v4/deployment_step_100000_bnrecal.pt",
+  "reference_bnrecal_deployment_onnx": "weights/v4/deployment_step_100000_bnrecal.onnx",
+  "reference_bnrecal_4benchmark_deploy_scores": {
+    "coco_v4n_sym": {
+      "noisy_mean_h_auc_5": 0.7337996725155972,
+      "clean_h_auc_5": 0.8908486066851773
+    },
+    "coco_v4n_hdr": {
+      "noisy_mean_h_auc_5": 0.6671348665666303,
+      "clean_h_auc_5": 0.8845007281692236
+    },
+    "coco_v4n_highwb": {
+      "noisy_mean_h_auc_5": 0.7166809572582136,
+      "clean_h_auc_5": 0.8915798285277561
+    },
+    "hpatches_v4n": {
+      "all": {
+        "noisy_mean_m5": 0.6438309470394559,
+        "clean_m5": 0.7251216237452524
+      },
+      "viewpoint": {
+        "noisy_mean_m5": 0.5949327703138529,
+        "clean_m5": 0.6602864349292498
+      },
+      "illumination": {
+        "noisy_mean_m5": 0.6944448492642027,
+        "clean_m5": 0.7922317314670791
+      }
+    }
+  },
+  "reference_bnrecal_deployment_export_directory": "outputs/deployment/v4/step100000_bnrecal"
+}

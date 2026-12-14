@@ -1,6 +1,10 @@
+import numpy as np
+import pytest
 import torch
 
-from rawfeat.features import extract_features, sample_descriptors, score_map
+from rawfeat.features import (
+    SUBPIXEL_METHODS, _refine_subpixel, extract_features, extract_keypoints_numpy, sample_descriptors, score_map,
+)
 from rawfeat.inference import extract_bayer
 from rawfeat.model import RawFeatureExtractor
 
@@ -68,3 +72,43 @@ def test_invalid_pixels_do_not_suppress_valid_keypoints():
     valid[0, 7, 12] = False
     result = extract_features(logits, dense, valid=valid, border=0)[0]
     assert result["points"].tolist() == [[12.0, 9.0]]
+
+
+@pytest.mark.parametrize("method", SUBPIXEL_METHODS[1:])
+def test_subpixel_keeps_nms_candidates_and_can_sample_integer_descriptors(method):
+    logits = torch.full((1, 65, 2, 2), -20.0)
+    logits[:, 64] = 3
+    logits[0, 0, 0, 0] = 5
+    logits[0, 27, 1, 1] = 5
+    logits[0, 28, 1, 1] = 4
+    logits[0, 26, 1, 1] = 3
+    descriptors = torch.arange(12, dtype=torch.float32).reshape(1, 3, 2, 2) + 1
+    integer = extract_features(logits, descriptors, border=0)[0]
+    explicit = extract_features(logits, descriptors, border=0, subpixel="none")[0]
+    assert all(torch.equal(integer[key], explicit[key]) for key in integer)
+    refined = extract_features(logits, descriptors, border=0, subpixel=method)[0]
+    ablation = extract_features(logits, descriptors, border=0, subpixel=method, points_only=True)[0]
+    torch.testing.assert_close(refined["points"], ablation["points"], atol=0, rtol=0)
+    torch.testing.assert_close(ablation["descriptors"], integer["descriptors"], atol=0, rtol=0)
+    torch.testing.assert_close(refined["scores"], integer["scores"], atol=0, rtol=0)
+    torch.testing.assert_close(refined["points"], torch.from_numpy(
+        extract_keypoints_numpy(logits, border=0, subpixel=method)[0]), atol=0, rtol=0)
+    border = (integer["points"] == 0).all(dim=1)
+    assert int(border.sum()) == 1
+    assert torch.equal(refined["points"][border], integer["points"][border])
+    assert (refined["points"][~border, 0] > integer["points"][~border, 0]).all()
+    assert ((refined["points"] - integer["points"]).abs() <= 0.5).all()
+    sampled = sample_descriptors(descriptors[0], refined["points"], 16, 16)
+    torch.testing.assert_close(refined["descriptors"], sampled, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("method", ("quadratic_prob", "quadratic_log"))
+def test_quadratic_peak_fits_a_cross_term_and_rejects_out_of_range_peaks(method):
+    y, x = np.mgrid[-1:2, -1:2].astype(np.float32)
+    center = np.array([[1, 1]], dtype=np.float32)
+    for dx in (0.25, 0.75):
+        surface = -4 - (x - dx)**2 - 2 * (y + 0.125)**2 - 0.4 * (x - dx) * (y + 0.125)
+        scores = surface + 10 if method == "quadratic_prob" else np.exp(surface)
+        expected = [[1.25, 0.875]] if dx < 0.5 else center
+        np.testing.assert_allclose(_refine_subpixel(scores, center, method), expected, atol=1e-6)
+    np.testing.assert_array_equal(_refine_subpixel(np.ones((3, 3), np.float32), center, method), center)

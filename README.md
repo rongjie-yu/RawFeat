@@ -4,7 +4,9 @@ RawFeat 以低照度相机的四通道 Bayer Raw 数据为输入，同时输出�
 
 训练阶段使用冻结的官方 SuperPoint 作为教师，蒸馏其关键点检测分布；同时利用几何对应训练描述子，并增加灰度恢复分支，引导共享骨干学习部分降噪能力。部署时融合 RepVGG 多分支并删除灰度分支，因此推理阶段只保留检测和描述子两条路径。
 
-当前版本是 **v3**（`configs/formal_v3.yaml`）。v3 在 v2（Brooks Unprocessing + Canon ELD 物理噪声）基础上，全链路将单应评估切换为低方差的 `cv2.USAC_MAGSAC`，并将训练升级为低动量 BN（`bn_momentum=0.01` + 训后 512 对重校准）、Phase B1 主干冻结描述子预热、暗部边缘加权 `gray_v3` 辅助损失，以及面向大视角与极暗光照的 `V3-B` 几何和独立宽域 `rgb_gain` 数据增强。首选权重为 [step 100000_bnrecal](weights/v3/checkpoint_step_100000_bnrecal.pt)（附融合无 gray 部署版 [deployment_step_100000_bnrecal.pt](weights/v3/deployment_step_100000_bnrecal.pt) 与 [deployment_step_100000_bnrecal.onnx](weights/v3/deployment_step_100000_bnrecal.onnx)，RTX 5090 单图前向中位 `0.824 ms`）。在完整 116-seq HPatches（单图 FP32，`USAC_MAGSAC@5`）上，RawFeat v3 五档含噪均值达 **62.27%**（Clean **72.11%**），较同口径 v2-100k（`60.22%`）提升 **+2.05 pp**、较 MeanAD+SuperPoint（`57.53%`）提升 **+4.74 pp**，其中 **Viewpoint 首次在 Clean（66.23% vs 65.97%）与全部 5 档噪声上全面超越 SuperPoint**；在固定 COCO 验证集上 `100k_bnrecal` 达 **81.50%**、`best_geometry` (`step 70k`) 达 **82.15%**（MeanAD+SuperPoint 为 `75.06%`）。详见 [v3 权重说明](weights/v3/README.md)、[v3 完整报告](docs/formal_v3_training_and_evaluation_report_20261204.md) 与 [v3 结果快照](docs/results/v3/)。
+当前版本是 **v4**（`configs/formal_v4.yaml`）。v4 在 v3（Brooks Unprocessing + Canon ELD + `USAC_MAGSAC`）基础上，系统解决了合成训练域与真实低光 HDR 部署域的对齐问题：修复 ELD 黑电平减法顺序偏差（`eld_black_level_fix=true`）并采用同曝光 SNR 解耦训练（`ratio_tie_prob=1.0`）配合零 `ratio` 确定性前端契约 **`Contract V1`**（`rawfeat/contract.py`，`weights/v4/contract_v1.json`）；结构上引入面向检测与描述子的双头可重参数化 Stage 2→Stage 3 跨层连接（`s2_skip_mode="dual"`，部署融合为单个 `1×1 Conv`，零残留 BN）；数据侧新增物理 Moffat HDR 炫光合成、过曝眩光核监督掩码（`hdr_prob=0.30, hdr_glare_cap=2.5`）、与部署一致的学生侧 `k=0.35` 软膝压缩及绿通道锚定宽域白平衡随机化（`wb_random_prob=0.35`, `wb_B ∈ [1.1, 4.0]`）。首选权重为 [step 100000](weights/v4/checkpoint_step_100000.pt)（附融合无 gray 部署版 [deployment_step_100000.pt](weights/v4/deployment_step_100000.pt) 与 [deployment_step_100000.onnx](weights/v4/deployment_step_100000.onnx)，并同步归档 `100k_bnrecal` 参照版；`632,161` 参数，RTX 5090 单图前向中位 `0.888 ms` @ `480×640`、`2.085 ms` @ `1104×1600`）。在生产推理口径（`Contract V1` + `threshold=0.0005` + `max_points=1024` + `Lowe's ratio=0.9` + `USAC_MAGSAC@5`）下，RawFeat v4 在 4 大基准上全面显著超越 v3-100k：**COCO-V4N-HDR 66.67%**（**+3.86 pp**，Clean 88.46%）、**COCO-V4N-HighWB 72.43%**（**+3.68 pp**，Clean 89.27%）、**COCO-V4N-sym 73.79%**（**+2.25 pp**，Clean 89.23%）、**完整 116-seq HPatches-V4N 64.52%**（**+1.61 pp**，Clean 72.24%，Viewpoint +1.86 pp / Illumination +1.35 pp）。详见 [v4 权重说明](weights/v4/README.md)、[v4 完整报告](docs/formal_v4_training_and_evaluation_report_20261213.md)、[v4 结果快照](docs/results/v4/) 与 [v4 HPatches 结果](docs/results/hpatches_v4/)。
+
+历史版本 **v3**（`configs/formal_v3.yaml`）首选权重为 [step 100000_bnrecal](weights/v3/checkpoint_step_100000_bnrecal.pt)（附部署版 [deployment_step_100000_bnrecal.pt](weights/v3/deployment_step_100000_bnrecal.pt) 与 [deployment_step_100000_bnrecal.onnx](weights/v3/deployment_step_100000_bnrecal.onnx)），在原线性口径 `USAC_MAGSAC@5` 下 HPatches 五档含噪均值 **62.27%**（Viewpoint Clean 66.23% 首次超越 SuperPoint）、COCO 验证集 **81.50%**（`step 70k` 82.15%），详见 [v3 权重说明](weights/v3/README.md)、[v3 完整报告](docs/formal_v3_training_and_evaluation_report_20261204.md) 与 [v3 结果快照](docs/results/v3/)。
 
 历史版本 **v2**（Unprocessing 版）首选权重为 [step 76000](weights/v2/checkpoint_step_076000.pt)（附部署版 [deployment_step_076000.pt](weights/v2/deployment_step_076000.pt) 与 [deployment_step_076000.onnx](weights/v2/deployment_step_076000.onnx)），旧 RANSAC 口径下 COCO 五档含噪 H-AUC@5 为 **68.8401%** vs MeanAD+SuperPoint **65.0769%**（+3.7632 pp），详见 [v2 权重说明](weights/v2/README.md) 与 [v2 结果快照](docs/results/v2/)。
 
@@ -226,9 +228,39 @@ $$
 
 `K` 是评估图像对的数量，`e_k` 是第 `k` 对图像四个角点的平均投影误差，`T` 是误差阈值（例如 1、3、5 像素）。每对图像的贡献被限制在 0 到 1：误差为 0 时贡献为 1，误差达到或超过 `T` 时贡献为 0。因此 H-AUC@5 越高表示几何估计越准；它不是关键点检测召回率，也不是“5 像素以内的样本比例”。报告同时给出 `success≤5`、匹配精度、重复性、检测点数和失败数，避免只看一个分数。
 
-## 6. v3、v2 与 v1 评估结果
+## 6. v4、v3、v2 与 v1 评估结果
 
-### 6.0 v3 评估结果（`USAC_MAGSAC`，Unprocessing + ELD）
+### 6.0 v4 评估结果（`Contract V1` + `deploy`，`USAC_MAGSAC`）
+
+完整训练、消融与成对 Bootstrap 审计见 [v4 完整报告](docs/formal_v4_training_and_evaluation_report_20261213.md)，证据归档于 [docs/results/v4](docs/results/v4/) 与 [docs/results/hpatches_v4](docs/results/hpatches_v4/)。全部评估在统一部署前端 **`Contract V1`**（[contract_v1.json](weights/v4/contract_v1.json)，单图因果增益锁定 + `k=0.35` 高光软膝，零外部 `ratio` 参数）与生产选点/匹配协议 **`deploy`**（`threshold=0.0005`、`max_points=1024`、`subpixel="none"`、MNN + `Lowe's ratio=0.9`、`USAC_MAGSAC@5`）下执行。
+
+#### v4 HPatches-V4N 合成 Raw 评估结果（116 序列 / 580 对 / 单图 FP32，`deploy`）
+
+| 分组 / 模型 | 五档含噪均值 (`M@5`) | Clean (`M@5`) | `M@1` | 匹配精度 | 1× / 4× / 16× / 64× / 100× |
+|---|---:|---:|---:|---:|---|
+| **ALL** — **RawFeat v4 (`step 100k`, 首选)** | **64.52%** | 72.24% | 16.23% | 62.0% | 71.9 / 71.7 / 67.3 / 58.2 / 53.6 |
+| **ALL** — RawFeat v4 (`100k_bnrecal`) | 64.38% | **72.51%** | **16.40%** | **62.3%** | 71.9 / 70.9 / 67.4 / 58.4 / 53.4 |
+| **ALL** — RawFeat v3 (`100k_bnrecal`) | 62.91% | 70.59% | 15.53% | 61.7% | 70.7 / 69.1 / 65.0 / 56.9 / 52.9 |
+| **Viewpoint** — **RawFeat v4 (`step 100k`, 首选)** | **59.65%** | 65.53% | 14.52% | 63.1% | 65.2 / 65.9 / 61.8 / 53.8 / 51.6 |
+| **Viewpoint** — RawFeat v4 (`100k_bnrecal`) | 59.49% | **66.03%** | **14.58%** | **63.3%** | 64.9 / 64.2 / 61.8 / 54.3 / 52.3 |
+| **Viewpoint** — RawFeat v3 (`100k_bnrecal`) | 57.79% | 63.55% | 13.42% | 62.7% | 63.7 / 62.9 / 59.2 / 52.7 / 50.4 |
+| **Illumination** — **RawFeat v4 (`step 100k`, 首选)** | **69.57%** | 79.19% | 18.00% | 60.9% | 78.7 / 77.7 / 73.0 / 62.7 / 55.7 |
+| **Illumination** — RawFeat v4 (`100k_bnrecal`) | 69.44% | **79.22%** | **18.28%** | **61.2%** | 79.1 / 77.8 / 73.2 / 62.6 / 54.5 |
+| **Illumination** — RawFeat v3 (`100k_bnrecal`) | 68.22% | 77.88% | 17.72% | 60.6% | 77.8 / 75.5 / 71.1 / 61.2 / 55.5 |
+
+#### v4 COCO-V4N 三大基准评估结果（256 源 / 1536 对 / `Contract V1` + `deploy`）
+
+| 基准 | RawFeat v4 (`step 100k`, 首选) | RawFeat v4 (`100k_bnrecal`) | RawFeat v3 (`100k_bnrecal`) | `v4(100k) − v3` (95% CI) | Clean (`v4 / v3`) |
+|---|---:|---:|---:|---:|---:|
+| **COCO-V4N-HDR**（高光炫光） | **66.67%** | **66.71%** | 62.80% | **+3.86 pp** `[+2.85, +4.89]` | **88.46%** / 85.44% |
+| **COCO-V4N-HighWB**（宽域高蓝增益） | **72.43%** | 71.67% | 68.74% | **+3.68 pp** `[+2.87, +4.51]` | **89.27%** / 87.13% |
+| **COCO-V4N-sym**（对称低光基准） | **73.79%** | 73.38% | 71.54% | **+2.25 pp** `[+1.45, +3.04]` | **89.23%** / 87.25% |
+
+跨三协议（`deploy` / `top1024` / `default`）全 12 个评测格中，首选权重 [step 100000](weights/v4/checkpoint_step_100000.pt) 较 v3-100k 全胜（`+0.97` 至 `+4.57 pp`），且相对 `100k_bnrecal` 10 胜 2 平（在 `COCO-V4N-HighWB` 上领先 `+0.76 pp [+0.20, +1.33]`，因收敛的 `bn_momentum=0.01` EMA 统计避免了重尾高 WB 批次上的浅层方差膨胀）。
+
+融合部署版 [deployment_step_100000.pt](weights/v4/deployment_step_100000.pt)（11/11 RepVGG 融合 + 2/2 S2 跨层融合、无 gray 分支、零残留 BN、632,161 参数、4.21G MACs @ `480×640` / 24.21G MACs @ `1104×1600`）在 RTX 5090 上单图前向中位延迟为 **0.888 ms**（`[1,4,240,320]`）与 **2.085 ms**（`[1,4,552,800]`，仅较 v3 增加 `0.13 ms`），同步导出通过动态尺寸与 ONNX Runtime 校验（`max_abs ≤ 1.38e-5`）的 [deployment_step_100000.onnx](weights/v4/deployment_step_100000.onnx)。
+
+### 6.1 v3 评估结果（`USAC_MAGSAC`，Unprocessing + ELD）
 
 完整训练与消融分析见 [v3 完整报告](docs/formal_v3_training_and_evaluation_report_20261204.md)，证据归档于 [docs/results/v3](docs/results/v3/) 与 [docs/results/hpatches_v3](docs/results/hpatches_v3/)。
 
@@ -260,7 +292,7 @@ $$
 
 融合部署版 [deployment_step_100000_bnrecal.pt](weights/v3/deployment_step_100000_bnrecal.pt)（11/11 RepVGG 融合、无 gray 分支、595,105 参数、4.03G MACs）在 RTX 5090 单图 `[1,4,240,320]` 网络前向中位延迟 **0.824 ms**（均值 **0.828 ms**，1,207.5 images/s），并已同步导出通过 ONNX Runtime 与动态尺寸核验的 [deployment_step_100000_bnrecal.onnx](weights/v3/deployment_step_100000_bnrecal.onnx)。
 
-### 6.1 v2 COCO 固定 Raw 验证结果（历史 RANSAC 口径，Unprocessing + ELD，256 源 / 1536 对）
+### 6.2 v2 COCO 固定 Raw 验证结果（历史 RANSAC 口径，Unprocessing + ELD，256 源 / 1536 对）
 
 使用 v2 首选权重 [step 76000](weights/v2/checkpoint_step_076000.pt)（协议 `rawfeat.coco.unprocessing.v1`，结果归档于 [docs/results/v2](docs/results/v2/)）：
 
@@ -292,7 +324,7 @@ $$
 
 按序列做 10000 次 cluster bootstrap：全部序列差值 95% 区间为 **[+0.66, +3.36] pp**（68 胜 / 48 负）；illumination 为 **+2.87 pp** `[+1.05, +4.79]`，viewpoint 为 **+1.18 pp** `[−0.79, +3.20]`。单图前向耗时 **0.970 ms**（SuperPoint 4.601 ms），端到端中位耗时 **4.125 ms**（SuperPoint 33.935 ms），峰值显存 **29.5 MiB**（SuperPoint 160.4 MiB）。
 
-### 6.1 v1 HPatches 合成 Raw 评估结果（历史 InvISP 协议，H-AUC@5）
+### 6.3 v1 HPatches 合成 Raw 评估结果（历史 InvISP 协议，H-AUC@5）
 
 以下历史结果由 v1 权重 [step 96000](weights/v1/checkpoint_step_096000.pt) 在 InvISP+ELD 合成 Raw HPatches（116 序列 / 580 对 / 单图推理）上完整运行得到，结果快照在 [docs/results/hpatches_v1](docs/results/hpatches_v1/)。
 
@@ -308,7 +340,7 @@ $$
 
 按序列做 10000 次 cluster bootstrap，全部序列的差值 95% 区间为 **[+0.51, +3.00] pp**；illumination 为 **[+1.27, +4.82] pp**，viewpoint 为 **[−1.15, +2.22] pp**。这说明 v1 在本合成 Raw 协议上整体高于对照，但 viewpoint 子集的差异仍不确定。
 
-### 6.2 单图耗时
+### 6.4 单图耗时
 
 下表是六档条件的平均单图结果，包含输入处理、网络前向和特征解码；cache 生成不计入。SuperPoint 行包含其 CPU MeanAD/去马赛克预处理。
 
@@ -319,7 +351,7 @@ $$
 
 本次完整评估总墙钟时间为 **608.1 秒**，其中包括 696 张图在六档条件下的两种单图推理、匹配、可视化和报告生成。
 
-### 6.3 典型场景
+### 6.5 典型场景
 
 每张总览图都包含同一场景的 **clean、ratio1、ratio4、ratio16、ratio64、ratio100** 六行；左列是 RawFeat，右列是 SuperPoint。绿色线表示满足 3 px 几何误差的 MNN，红色线表示错误匹配，黄色框/蓝色框分别表示估计和真实单应性投影。图像展示的是合成 Raw 输入，不是原始 sRGB。
 
@@ -480,13 +512,20 @@ outputs/hpatches_synthetic_raw_v1/full_step096000/report/report.md
 
 | 路径 | 内容 |
 |---|---|
-| `rawfeat/model.py` | RawFeat 网络和 RepVGG 部署融合 |
+| `rawfeat/model.py` | RawFeat 网络、双头 S2→S3 跨层连接与 RepVGG 部署融合 |
+| `rawfeat/contract.py` | `Contract V1` 确定性单图/首帧增益与高光软膝输入前端 |
 | `rawfeat/onnx_export.py` / `scripts/export_onnx.py` | ONNX 部署导出、图检查和 PyTorch/ONNX Runtime 数值核对 |
 | `rawfeat/losses.py` | 检测、匹配、gray 三项 loss |
-| `rawfeat/data.py` / `rawfeat/noise.py` / `rawfeat/sensor.py` | COCO 合成 Raw、ELD 噪声和数值域转换 |
+| `rawfeat/data.py` / `rawfeat/noise.py` / `rawfeat/sensor.py` | COCO 合成 Raw、HDR 炫光、宽域白平衡、ELD 噪声和数值域转换 |
 | `rawfeat/hpatches.py` / `rawfeat/hpatches_report.py` | HPatches cache、单图评估和自动报告 |
-| `configs/formal.yaml` | 100000 更新正式训练配置 |
-| `weights/v2/` | **v2**（Unprocessing）训练权重、融合部署 `.pt`/`.onnx` 和 SHA256 清单 |
+| `configs/formal_v4.yaml` | **v4** 100000 更新正式训练配置 |
+| `weights/v4/` | **v4** 训练权重、融合部署 `.pt`/`.onnx`、`contract_v1.json` 与 SHA256 清单 |
+| `docs/results/v4/` | v4 正式 100k 训练曲线、配置、导出报告、四基准评估与验证快照 |
+| `docs/results/hpatches_v4/` | v4 HPatches-V4N（`Contract V1` + `deploy`/`top1024`/`default`）全量评估摘要 |
+| `weights/v3/` | v3 训练权重、融合部署 `.pt`/`.onnx` 和 SHA256 清单 |
+| `docs/results/v3/` | v3 正式 100k 训练曲线、配置、导出报告与 COCO 验证快照 |
+| `docs/results/hpatches_v3/` | v3 HPatches（`USAC_MAGSAC`）全量评估摘要 |
+| `weights/v2/` | v2（Unprocessing）训练权重、融合部署 `.pt`/`.onnx` 和 SHA256 清单 |
 | `docs/results/v2/` | v2 正式 100k 训练曲线、配置、导出报告与 COCO 验证快照 |
 | `docs/results/hpatches_v2/` | v2 HPatches（Unprocessing）全量评估报告与延迟统计 |
 | `weights/v1/` | v1（InvISP）训练 checkpoint 和 SHA256 清单 |

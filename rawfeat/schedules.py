@@ -34,6 +34,17 @@ def matching_coefficient(step: int, config: dict) -> float:
     return max_w * max(0.0, min(1.0, (k - det - desc_warm) / config['matching_ramp']))
 
 
+def distill_coefficient(step: int, config: dict) -> float:
+    max_w = float(config.get('desc_distill_weight_max', 0.0))
+    ramp_step = step + 1 - config['detection_updates'] - config.get('descriptor_warmup', 0)
+    if max_w == 0.0 or ramp_step <= 0:
+        return 0.0
+    ramp = config['matching_ramp']
+    if ramp_step <= ramp:
+        return max_w * ramp_step / ramp
+    return max_w
+
+
 def gray_coefficient(step: int, config: dict) -> float:
     k = step + 1
     initial = float(config.get('gray_weight_initial', 10.0))
@@ -74,6 +85,7 @@ def update_schedule(step: int, config: dict) -> dict:
         'backbone_frozen': backbone_frozen(step, config),
         'lr': learning_rate(step, config),
         'matching_weight': matching_coefficient(step, config),
+        'distill_weight': distill_coefficient(step, config),
         'gray_weight': gray_coefficient(step, config),
         'ratio_limit': ratio_limit(step, config),
     }

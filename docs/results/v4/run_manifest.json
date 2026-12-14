@@ -1,0 +1,21 @@
+{
+  "command": [
+    "/homes/rongjie/projects/RawFeat/rawfeat/cli.py",
+    "train",
+    "--config",
+    "configs/formal_v4.yaml"
+  ],
+  "started_utc": "2026-12-12T20:29:07.080749+00:00",
+  "preflight": {
+    "ready": true,
+    "mode": "formal",
+    "raw_synthesis": "unprocessing.canon5d4",
+    "train_sources": 118287,
+    "validation_ready": true,
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "free_memory_bytes": 32594722816,
+    "total_memory_bytes": 33668857856,
+    "torch": "2.12.1+cu130",
+    "cuda": "13.0"
+  }
+}

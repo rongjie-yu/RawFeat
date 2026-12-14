@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 from torch.nn import functional as F
 
+from .contract import contract_from_bayer
 from .features import extract_features, sample_descriptors
 from .checkpoint import write_json
 from .losses import detection_terms, pair_losses
 from .metrics import pair_metrics
 from .schedules import update_schedule
+from .sensor import BLACK_LEVEL, WB_ANCHOR, pack_student
 from .validation import RATIOS, cache_path, read_manifest
 
 
@@ -108,53 +112,86 @@ def diagnose_model(model, teacher, config, output: Path, step: int, *, images: i
     device = next(model.parameters()).device
     clean_points, clean_targets = {}, {}
     rows, pair_rows, buckets = [], [], {}
-    for bucket in ('clean', *map(str, RATIOS)):
-        selected_rows, selected_pairs = [], []
-        for index, image in enumerate(manifest['images'][:images]):
-            pair = torch.load(cache_path(config['validation_cache'], index, bucket), map_location='cpu', weights_only=True)
-            pair = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in pair.items()}
-            logits_t, grid_t = teacher(pair['srgb_gray'])
-            valid = pair['valid_pixels'][:, 0]
-            references = extract_features(logits_t, grid_t, valid=valid)
-            out = model(pair['packed'], compute_descriptors=geometry)
-            grid = out['descriptors'] if geometry else out['logits'].new_zeros((2, 1, *out['logits'].shape[-2:]))
-            selections = {name: extract_features(out['logits'], grid, threshold=threshold, max_points=k, valid=valid)
-                          for name, threshold, k in (('formal', .005, 1024), ('top400', -float('inf'), 400), ('top1024', -float('inf'), 1024))}
-            if bucket == 'clean':
-                clean_points[index] = [f['points'].clone() for f in selections['formal']]
-                clean_targets[index] = pair['clean_gray'].clone()
-            if not torch.equal(clean_targets[index], pair['clean_gray']):
-                raise RuntimeError('noise buckets do not share the same clean supervision')
-            oracle = {'oracle_available': geometry, 'oracle_retrieval_top1': None, 'oracle_correspondences': None,
-                      'oracle_diagonal_cosine': None, 'oracle_offdiagonal_cosine': None}
-            if geometry:
-                (pa, pb), _ = point_pairs(references, pair, 10527000+index, device)
-                a = sample_descriptors(grid[0], pa, 480, 640); b = sample_descriptors(grid[1], pb, 480, 640)
-                sim = a@b.T; diagonal = torch.arange(len(a), device=device)
-                oracle.update(oracle_retrieval_top1=float(((sim.argmax(1) == diagonal).float().mean() + (sim.argmax(0) == diagonal).float().mean())/2),
-                              oracle_correspondences=len(a), oracle_diagonal_cosine=mean_or_none(sim.diagonal()),
-                              oracle_offdiagonal_cosine=mean_or_none(sim[~torch.eye(len(a), dtype=torch.bool, device=device)]))
-                for name, features in selections.items():
-                    numpy_features = [{k: v.cpu().numpy() for k, v in f.items()} for f in features]
-                    metrics = pair_metrics(*numpy_features, pair['homography'].cpu().numpy(), valid[0].cpu().numpy(), valid[1].cpu().numpy())
-                    metrics = {k: v if np.isfinite(v) else None for k, v in metrics.items()}
-                    selected_pairs.append({'image_position': index, 'source': image['image'], 'bucket': bucket,
-                                           'selection': name, 'geometry_available': True, **metrics})
-            for view in (0, 1):
-                metrics = detector_view(out['logits'][view], logits_t[view], pair['valid_cells'][view], references[view]['points'])
-                metrics.update(gray_metrics(out['gray'][view], pair['clean_gray'][view], pair['valid_pixels'][view], pair['packed'][view]))
-                stability = recall_metrics(clean_points[index][view], selections['formal'][view]['points'])
-                metrics.update(clean_point_retention_1px=stability['recall_1px'], clean_point_retention_3px=stability['recall_3px'],
-                               clean_reference_count=stability['reference_count'], **oracle)
-                for name, features in selections.items():
-                    recalls = recall_metrics(references[view]['points'], features[view]['points'])
-                    metrics.update({name+'_'+k: v for k, v in recalls.items()})
-                selected_rows.append({'image_position': index, 'source': image['image'], 'view': view,
-                                      'bucket': bucket, 'actual_ratio': pair['ratios'][view], 'clean': bucket == 'clean', **metrics})
-        buckets[bucket] = {'views': len(selected_rows), 'sources': images, 'mean': average(selected_rows),
-                           'selections': {name: average([r for r in selected_pairs if r['selection'] == name])
-                                          for name in ('formal', 'top400', 'top1024')}}
-        rows.extend(selected_rows); pair_rows.extend(selected_pairs)
+    use_contract = config.get("input_contract", "none") == "v1"
+    oracle_rescale = bool(config.get("eld_black_level_fix", False))
+    prev_cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+      with ThreadPoolExecutor(max_workers=8) as pool:
+        for bucket in ('clean', *map(str, RATIOS)):
+            selected_rows, selected_pairs, pair_futures = [], [], []
+            for index, image in enumerate(manifest['images'][:images]):
+                pair = torch.load(cache_path(config['validation_cache'], index, bucket), map_location='cpu', weights_only=True)
+                pair = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in pair.items()}
+                logits_t, grid_t = teacher(pair['srgb_gray'])
+                valid = pair['valid_pixels'][:, 0]
+                references = extract_features(logits_t, grid_t, valid=valid)
+                wb_g_norm = pair.get('white_balance_g_norm')
+                if use_contract:
+                    if wb_g_norm is not None:
+                        packed_in = contract_from_bayer(
+                            pair['noisy_bayer_dn'], ref_bayer_dn=pair['noisy_bayer_dn'][0:1], white_balance=wb_g_norm
+                        )[0]
+                    else:
+                        packed_in = contract_from_bayer(pair['noisy_bayer_dn'], ref_bayer_dn=pair['noisy_bayer_dn'][0:1])[0]
+                elif oracle_rescale:
+                    noisy_bayer = pair['noisy_bayer_dn'].clone()
+                    if bucket != 'clean':
+                        noisy_bayer[0] = (noisy_bayer[0] - BLACK_LEVEL) * float(pair['ratios'][0]) + BLACK_LEVEL
+                        noisy_bayer[1] = (noisy_bayer[1] - BLACK_LEVEL) * float(pair['ratios'][1]) + BLACK_LEVEL
+                    if wb_g_norm is not None:
+                        wb_oracle = tuple(WB_ANCHOR * float(x) for x in wb_g_norm)
+                        packed_in = pack_student(noisy_bayer, white_balance=wb_oracle)
+                    else:
+                        packed_in = pack_student(noisy_bayer)
+                else:
+                    packed_in = pair['packed']
+                out = model(packed_in, compute_descriptors=geometry)
+                grid = out['descriptors'] if geometry else out['logits'].new_zeros((2, 1, *out['logits'].shape[-2:]))
+                selections = {name: extract_features(out['logits'], grid, threshold=threshold, max_points=k, valid=valid)
+                              for name, threshold, k in (('formal', .005, 1024), ('top400', -float('inf'), 400), ('top1024', -float('inf'), 1024))}
+                if bucket == 'clean':
+                    clean_points[index] = [f['points'].clone() for f in selections['formal']]
+                    clean_targets[index] = pair['clean_gray'].clone()
+                if not torch.equal(clean_targets[index], pair['clean_gray']):
+                    raise RuntimeError('noise buckets do not share the same clean supervision')
+                oracle = {'oracle_available': geometry, 'oracle_retrieval_top1': None, 'oracle_correspondences': None,
+                          'oracle_diagonal_cosine': None, 'oracle_offdiagonal_cosine': None}
+                if geometry:
+                    (pa, pb), _ = point_pairs(references, pair, 10527000+index, device)
+                    a = sample_descriptors(grid[0], pa, 480, 640); b = sample_descriptors(grid[1], pb, 480, 640)
+                    sim = a@b.T; diagonal = torch.arange(len(a), device=device)
+                    oracle.update(oracle_retrieval_top1=float(((sim.argmax(1) == diagonal).float().mean() + (sim.argmax(0) == diagonal).float().mean())/2),
+                                  oracle_correspondences=len(a), oracle_diagonal_cosine=mean_or_none(sim.diagonal()),
+                                  oracle_offdiagonal_cosine=mean_or_none(sim[~torch.eye(len(a), dtype=torch.bool, device=device)]))
+                    homography_np = pair['homography'].cpu().numpy()
+                    valid0_np = valid[0].cpu().numpy()
+                    valid1_np = valid[1].cpu().numpy()
+                    for name, features in selections.items():
+                        numpy_features = [{k: v.cpu().numpy() for k, v in f.items()} for f in features]
+                        fut = pool.submit(pair_metrics, numpy_features[0], numpy_features[1], homography_np, valid0_np, valid1_np)
+                        pair_futures.append((index, image['image'], bucket, name, fut))
+                for view in (0, 1):
+                    metrics = detector_view(out['logits'][view], logits_t[view], pair['valid_cells'][view], references[view]['points'])
+                    metrics.update(gray_metrics(out['gray'][view], pair['clean_gray'][view], pair['valid_pixels'][view], packed_in[view]))
+                    stability = recall_metrics(clean_points[index][view], selections['formal'][view]['points'])
+                    metrics.update(clean_point_retention_1px=stability['recall_1px'], clean_point_retention_3px=stability['recall_3px'],
+                                   clean_reference_count=stability['reference_count'], **oracle)
+                    for name, features in selections.items():
+                        recalls = recall_metrics(references[view]['points'], features[view]['points'])
+                        metrics.update({name+'_'+k: v for k, v in recalls.items()})
+                    selected_rows.append({'image_position': index, 'source': image['image'], 'view': view,
+                                          'bucket': bucket, 'actual_ratio': pair['ratios'][view], 'clean': bucket == 'clean', **metrics})
+            for index, src_img, bkt, name, fut in pair_futures:
+                metrics = {k: v if np.isfinite(v) else None for k, v in fut.result().items()}
+                selected_pairs.append({'image_position': index, 'source': src_img, 'bucket': bkt,
+                                       'selection': name, 'geometry_available': True, **metrics})
+            buckets[bucket] = {'views': len(selected_rows), 'sources': images, 'mean': average(selected_rows),
+                               'selections': {name: average([r for r in selected_pairs if r['selection'] == name])
+                                              for name in ('formal', 'top400', 'top1024')}}
+            rows.extend(selected_rows); pair_rows.extend(selected_pairs)
+    finally:
+        cv2.setNumThreads(prev_cv_threads)
     actual = {str(ratio): {'views': len(values), 'mean': average(values)} for ratio in RATIOS
               if (values := [r for r in rows if not r['clean'] and r['actual_ratio'] == ratio])}
     recall = [buckets[str(r)]['mean']['formal_recall_1px'] for r in RATIOS]
@@ -186,7 +223,7 @@ def cosine(a, b) -> float | None:
 
 def gradient_probe(model, batches: list[dict], config: dict, step: int, optimizer) -> dict:
     """Four-micro weighted task gradients on a disposable model; no optimizer step."""
-    from .training import set_training_mode
+    from .training import clean_descriptor_targets, set_training_mode
     tested = copy.deepcopy(model)
     set_training_mode(tested, config, step)
     params = list(tested.parameters()); active_indices = [i for i, p in enumerate(params) if p.requires_grad]
@@ -199,6 +236,10 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
     num_micro = max(1, len(batches))
     for batch in batches:
         out = tested(batch['packed'], compute_descriptors=weight > 0)
+        clean_desc = None
+        distill_weight = sched.get('distill_weight', 0.0) if batch.get('clean_packed') is not None else 0.0
+        if distill_weight > 0:
+            clean_desc = clean_descriptor_targets(tested, batch['clean_packed'])
         losses = pair_losses(
             out,
             batch['teacher_logits'],
@@ -213,11 +254,14 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
             gray_grad_weight=float(config.get('gray_grad_weight', 2.0)),
             gray_min_ratio_weight=float(config.get('gray_min_ratio_weight', 0.2)),
             backbone_frozen=frozen,
+            clean_descriptors=clean_desc,
+            distill_weight=distill_weight,
         )
         objectives = {
             'det': None if frozen else losses['det'],
             'gray': None if frozen else gray_weight * losses['gray'],
             'match': weight * losses['match'] if losses['match'] is not None else None,
+            'distill': distill_weight * losses['distill'] if losses['distill'] is not None else None,
             'total': losses['total'],
         }
         for task in ('det', 'gray'):
@@ -236,6 +280,7 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
             losses_mean[task] = losses_mean.get(task, 0.) + float(objective.detach())/num_micro
     total = vectors['det'] + vectors['gray']
     if 'match' in vectors: total = total + vectors['match']
+    if 'distill' in vectors: total = total + vectors['distill']
     relative = float((total-vectors['total']).norm()/vectors['total'].norm().clamp_min(1e-12))
     if not torch.isfinite(total).all() or relative > 5e-4:
         raise RuntimeError(f'accumulated task gradients do not reconstruct total (relative_l2={relative:.3e})')
@@ -256,10 +301,14 @@ def gradient_probe(model, batches: list[dict], config: dict, step: int, optimize
                         'cos_det_match': cosine(selected['det'], selected['match']) if 'match' in selected else None,
                         'cos_det_gray': cosine(selected['det'], selected['gray'])}
         if 'match' not in vectors: stats[group]['weighted_gradient_norms']['match'] = None
+        if 'distill' in selected:
+            stats[group]['cos_distill_match'] = cosine(selected['distill'], selected['match'])
+            stats[group]['cos_distill_det'] = cosine(selected['distill'], selected['det'])
     adam = {name: int(optimizer.state[p]['step']) if optimizer.state[p] else 0 for name, p in model.named_parameters()}
     norm = float(vectors['total'].norm())
     return {'optimizer_updates': 0, 'next_update': step+1, 'microbatches': len(batches),
             'matching_available': weight > 0, 'matching_weight': weight, 'gray_weight': gray_weight,
+            'distill_weight': sched.get('distill_weight', 0.0),
             'backbone_frozen': frozen,
             'weighted_losses': {**losses_mean, 'match': losses_mean.get('match')}, 'groups': stats,
             'global_norm': norm, 'clip_factor': min(1., 5/(norm+1e-6)), 'gradient_sum_relative_l2': relative,

@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from .contract import contract_v1_json_spec
 from .schedules import update_schedule
 
 
@@ -63,7 +64,24 @@ def restore_rng(state: dict[str, Any], device: torch.device | str | None = None)
 
 def core_training_contract(config: dict[str, Any]) -> dict[str, Any]:
     """Essential training hyperparameters that must remain consistent across resume."""
-    return {key: copy.deepcopy(config[key]) for key in CONTRACT_KEYS}
+    contract = {key: copy.deepcopy(config[key]) for key in CONTRACT_KEYS}
+    contract["schedule"].setdefault("desc_distill_weight_max", 0.0)
+    contract["joint_high_noise_prob"] = float(config.get("joint_high_noise_prob", 0.0))
+    if contract["joint_high_noise_prob"] > 0.0:
+        contract["joint_high_noise_min"] = float(config.get("joint_high_noise_min", 32.0))
+    contract["ratio_tie_prob"] = float(config.get("ratio_tie_prob", 0.0))
+    contract["input_contract"] = str(config.get("input_contract", "none"))
+    contract["eld_black_level_fix"] = bool(config.get("eld_black_level_fix", False))
+    contract["s2_skip_mode"] = str(config.get("s2_skip_mode", "none"))
+    contract["hdr_prob"] = float(config.get("hdr_prob", 0.0))
+    if contract["hdr_prob"] > 0.0 and float(config.get("hdr_glare_cap", 0.0)) > 0.0:
+        contract["hdr_glare_cap"] = float(config["hdr_glare_cap"])
+    contract["student_soft_knee"] = float(config.get("student_soft_knee", 1.0))
+    contract["wb_random_prob"] = float(config.get("wb_random_prob", 0.0))
+    if contract["wb_random_prob"] > 0.0:
+        contract["wb_red_range"] = [float(x) for x in config.get("wb_red_range", [1.10, 2.60])]
+        contract["wb_blue_range"] = [float(x) for x in config.get("wb_blue_range", [1.10, 4.00])]
+    return contract
 
 
 def _to_cpu(obj: Any) -> Any:
@@ -90,7 +108,7 @@ def build_checkpoint(
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
     effective_batch = config["batch_pairs"] * config["accumulation"]
-    return {
+    payload = {
         "format": CHECKPOINT_FORMAT,
         "step": int(step),
         "phase": update_schedule(max(0, step - 1), config["schedule"])["phase"],
@@ -105,6 +123,9 @@ def build_checkpoint(
         "clipped_count": int(clipped_count),
         "saved_utc": datetime.now(timezone.utc).isoformat(),
     }
+    if config.get("input_contract", "none") == "v1" or config.get("validation_input_contract") == "v1":
+        payload["contract"] = contract_v1_json_spec()
+    return payload
 
 
 def save_checkpoint(path: Path, payload: dict[str, Any]) -> None:
@@ -171,7 +192,7 @@ def load_checkpoint(
     detection_updates = config["schedule"]["detection_updates"]
     descriptor_warmup = config["schedule"].get("descriptor_warmup", 0)
     for name, parameter in model.named_parameters():
-        if name.startswith("descriptor."):
+        if name.startswith("descriptor.") or name.startswith("descriptor_skip."):
             expected = max(0, step - detection_updates)
         else:
             frozen_steps = max(0, min(step, detection_updates + descriptor_warmup) - detection_updates)

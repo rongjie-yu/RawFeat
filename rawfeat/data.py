@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import os
 from pathlib import Path
 import threading
+from typing import Any
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
 import albumentations as A
@@ -15,8 +17,27 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
+from .contract import (
+    CANON_WB_G_NORM,
+    apply_contract,
+    estimate_gain,
+    normalize_packed,
+    pack_bayer_dn,
+)
 from .noise import CanonELD
-from .sensor import BLACK_LEVEL, clean_gray, pack_student, sample_bayer, unprocess_to_sensor_rgb
+from .sensor import (
+    BLACK_LEVEL,
+    CANON_BLUE_GAIN,
+    CANON_RED_GAIN,
+    SIGNAL_RANGE,
+    WHITE_BALANCE,
+    WHITE_LEVEL,
+    anchored_white_balance,
+    clean_gray,
+    pack_student,
+    sample_bayer,
+    unprocess_to_sensor_rgb,
+)
 
 
 HEIGHT = 480
@@ -25,6 +46,140 @@ WIDTH = 640
 _THREAD_LOCAL = threading.local()
 _GEOMETRY_CACHE: dict[tuple[int, str], tuple[torch.nn.Module, torch.nn.Module, torch.Tensor, float]] = {}
 _FULL_VALID_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_COORD_GRID_CACHE: dict[tuple[int, torch.dtype, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _log_uniform(rng: np.random.Generator, low: float, high: float) -> float:
+    return float(math.exp(rng.uniform(math.log(low), math.log(high))))
+
+
+def sample_online_hdr_params(
+    crop_seed: int,
+    geometry_seed: int,
+    homography: np.ndarray,
+    *,
+    hdr_prob: float,
+    height: int = HEIGHT,
+    width: int = WIDTH,
+) -> dict[str, Any] | None:
+    """Sample independent anisotropic elliptical Moffat HDR light sources (training-only family)."""
+    rng = np.random.default_rng(np.random.SeedSequence([int(crop_seed), int(geometry_seed), 202606]))
+    if float(rng.random()) >= hdr_prob:
+        return None
+    short_side = float(min(height, width))
+    a_base = _log_uniform(rng, 0.18, 0.70)
+    a_a = a_base * _log_uniform(rng, 0.85, 1.18)
+    a_b = a_base * _log_uniform(rng, 0.85, 1.18)
+    num_lights = int(rng.integers(1, 4))  # Uniform{1, 2, 3}
+
+    def _sample_light() -> dict[str, float]:
+        return {
+            "x": float(rng.uniform(0.0, float(width))),
+            "y": float(rng.uniform(0.0, float(height))),
+            "s": _log_uniform(rng, 0.02, 0.12) * short_side,
+            "ar": _log_uniform(rng, 0.5, 2.0),
+            "theta": float(rng.uniform(0.0, math.pi)),
+            "beta": float(rng.uniform(1.2, 2.5)),
+            "A": _log_uniform(rng, 6.0, 180.0),
+        }
+
+    lights_a = [_sample_light() for _ in range(num_lights)]
+    h_mat = np.asarray(homography, dtype=np.float64)
+    lights_b: list[dict[str, float]] = []
+    for light in lights_a:
+        vec = h_mat @ np.array([light["x"], light["y"], 1.0], dtype=np.float64)
+        w = vec[2] if abs(vec[2]) > 1e-8 else 1e-8
+        lights_b.append({
+            "x": float(vec[0] / w),
+            "y": float(vec[1] / w),
+            "s": light["s"],
+            "ar": light["ar"],
+            "theta": light["theta"],
+            "beta": light["beta"],
+            "A": light["A"] * _log_uniform(rng, 0.75, 1.33),
+        })
+
+    b_event = "none"
+    if float(rng.random()) < 0.25:
+        if float(rng.random()) < 0.50:
+            lights_b.append(_sample_light())
+            b_event = "add"
+        else:
+            drop_idx = int(rng.integers(0, len(lights_b)))
+            lights_b.pop(drop_idx)
+            b_event = "remove"
+
+    return {
+        "a_base": a_base,
+        "a_a": a_a,
+        "a_b": a_b,
+        "lights_a": lights_a,
+        "lights_b": lights_b,
+        "b_event": b_event,
+    }
+
+
+def render_moffat_lmap(
+    ambient: float,
+    lights: list[dict[str, float]],
+    *,
+    height: int = HEIGHT,
+    width: int = WIDTH,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Render anisotropic elliptical Moffat Lmap = a * (1 + sum_k A_k * (1 + d_ellip^2)^(-beta))."""
+    dev_key = device.index if device.type == "cuda" and device.index is not None else (-1 if device.type != "cuda" else torch.cuda.current_device())
+    grid_key = (dev_key, dtype, height, width)
+    grid = _COORD_GRID_CACHE.get(grid_key)
+    if grid is None:
+        ys = torch.arange(height, device=device, dtype=dtype).view(height, 1)
+        xs = torch.arange(width, device=device, dtype=dtype).view(1, width)
+        grid = (ys, xs)
+        _COORD_GRID_CACHE[grid_key] = grid
+    ys, xs = grid
+    acc = torch.ones((height, width), device=device, dtype=dtype)
+    for light in lights:
+        dx = xs - float(light["x"])
+        dy = ys - float(light["y"])
+        cos_t = math.cos(float(light["theta"]))
+        sin_t = math.sin(float(light["theta"]))
+        u = dx * cos_t + dy * sin_t
+        v = -dx * sin_t + dy * cos_t
+        su = float(light["s"])
+        sv = su * float(light["ar"])
+        d_ellip_sq = (u / su).square() + (v / sv).square()
+        acc = acc + float(light["A"]) * (1.0 + d_ellip_sq).pow(-float(light["beta"]))
+    return acc * float(ambient)
+
+
+def apply_student_soft_knee(packed: torch.Tensor, knee: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Luminance-coupled soft knee identical in formula to Contract V1; preserves negatives."""
+    knee_f = float(knee)
+    headroom = 1.0 - knee_f
+    lum = packed.mean(dim=1, keepdim=True)
+    lum_clamped = lum.clamp_min(knee_f)
+    excess = lum_clamped - knee_f
+    scale = (knee_f + headroom * excess / (excess + headroom)) / lum_clamped
+    out = (scale * packed).clamp_max(1.0)
+    return out, lum[:, 0] > knee_f
+
+
+def sample_online_wb(
+    crop_seed: int,
+    appearance_a_seed: int,
+    *,
+    wb_random_prob: float,
+    wb_red_range: tuple[float, float],
+    wb_blue_range: tuple[float, float],
+) -> tuple[float, float, bool]:
+    """Deterministically sample shared pair white balance or fall back to Canon EOS 5D4 WB."""
+    rng = np.random.default_rng(np.random.SeedSequence([int(crop_seed), int(appearance_a_seed), 202607]))
+    if float(rng.random()) < wb_random_prob:
+        wb_r = _log_uniform(rng, wb_red_range[0], wb_red_range[1])
+        wb_b = _log_uniform(rng, wb_blue_range[0], wb_blue_range[1])
+        return wb_r, wb_b, True
+    return CANON_RED_GAIN, CANON_BLUE_GAIN, False
 
 
 def _appearance_pipeline(noop_prob: float = 0.70) -> A.Compose:
@@ -97,6 +252,7 @@ class PairRequest:
     clean: bool = False
     rgb_gain: float = 1.0
     rgb_gain_b: float | None = None
+    contract_ref: int = 0
 
 
 def image_paths(coco_root: str | Path, split: str | None = None) -> list[Path]:
@@ -301,13 +457,55 @@ class PairGenerator:
         *,
         geometry_preset: str = "v2",
         appearance_noop_prob: float = 0.70,
+        input_contract: str = "none",
+        dark_raw: bool = False,
+        eld_black_level_fix: bool = False,
+        hdr_prob: float = 0.0,
+        hdr_glare_cap: float = 0.0,
+        student_soft_knee: float = 1.0,
+        wb_random_prob: float = 0.0,
+        wb_red_range: tuple[float, float] | list[float] = (1.10, 2.60),
+        wb_blue_range: tuple[float, float] | list[float] = (1.10, 4.00),
     ):
         if device.type != "cuda":
             raise RuntimeError("Raw pair generation requires CUDA")
+        if input_contract not in ("none", "v1"):
+            raise ValueError(f"unsupported input_contract: {input_contract!r}")
+        if eld_black_level_fix and (dark_raw or input_contract != "none"):
+            raise ValueError("eld_black_level_fix cannot be combined with dark_raw or input_contract")
+        if not (0.0 <= float(hdr_prob) <= 1.0):
+            raise ValueError("hdr_prob must lie in [0, 1]")
+        if not (math.isfinite(float(hdr_glare_cap)) and float(hdr_glare_cap) >= 0.0):
+            raise ValueError("hdr_glare_cap must be finite and >= 0")
+        if not (0.0 < float(student_soft_knee) <= 1.0):
+            raise ValueError("student_soft_knee must lie in (0, 1]")
+        if float(hdr_glare_cap) > 0.0 and not (float(hdr_prob) > 0.0 and float(student_soft_knee) < 1.0):
+            raise ValueError("hdr_glare_cap > 0 requires hdr_prob > 0 and student_soft_knee < 1")
+        if not (0.0 <= float(wb_random_prob) <= 1.0):
+            raise ValueError("wb_random_prob must lie in [0, 1]")
+        if len(wb_red_range) != 2 or not (0.0 < float(wb_red_range[0]) <= float(wb_red_range[1])):
+            raise ValueError("wb_red_range must be [low, high] with 0 < low <= high")
+        if len(wb_blue_range) != 2 or not (0.0 < float(wb_blue_range[0]) <= float(wb_blue_range[1])):
+            raise ValueError("wb_blue_range must be [low, high] with 0 < low <= high")
+        if float(hdr_prob) > 0.0 and not eld_black_level_fix:
+            raise ValueError("hdr_prob > 0 requires eld_black_level_fix=True")
+        if (float(hdr_prob) > 0.0 or float(student_soft_knee) < 1.0 or float(wb_random_prob) > 0.0) and (
+            dark_raw or input_contract != "none"
+        ):
+            raise ValueError("hdr_prob, student_soft_knee, and wb_random_prob cannot be combined with dark_raw or input_contract")
         self.eld = eld
         self.device = device
         self.geometry_preset = geometry_preset
         self.appearance_noop_prob = appearance_noop_prob
+        self.input_contract = input_contract
+        self.dark_raw = bool(dark_raw or input_contract == "v1")
+        self.eld_black_level_fix = bool(eld_black_level_fix)
+        self.hdr_prob = float(hdr_prob)
+        self.hdr_glare_cap = float(hdr_glare_cap)
+        self.student_soft_knee = float(student_soft_knee)
+        self.wb_random_prob = float(wb_random_prob)
+        self.wb_red_range = (float(wb_red_range[0]), float(wb_red_range[1]))
+        self.wb_blue_range = (float(wb_blue_range[0]), float(wb_blue_range[1]))
 
     def _finish_base(
         self,
@@ -318,6 +516,7 @@ class PairGenerator:
         image: str,
         *,
         precomputed_masks: tuple[torch.Tensor, torch.Tensor] | None = None,
+        white_balance: tuple[float, float, float, float] | None = None,
     ) -> dict:
         # Warp continuous RGB/sensor values first; Bayer sampling and noise follow.
         srgb = srgb.clone()
@@ -331,30 +530,81 @@ class PairGenerator:
         valid_pixels, valid_cells = valid_masks(homography) if precomputed_masks is None else precomputed_masks
         bayer = sample_bayer(sensor)
         gray_srgb = kornia.color.rgb_to_grayscale(srgb)
+        c_gray = (
+            clean_gray(sensor)
+            if white_balance is None
+            else clean_gray(sensor, white_balance=white_balance).clamp_max(1.0)
+        )
         return {"clean_bayer_dn": bayer, "srgb_gray": gray_srgb,
-                "clean_gray": clean_gray(sensor), "valid_pixels": valid_pixels,
+                "clean_gray": c_gray, "valid_pixels": valid_pixels,
                 "valid_cells": valid_cells, "homography": homography,
                 "crop": crop, "image": image}
 
     @torch.no_grad()
-    def generate_base(self, request: PairRequest, *, fixed_crop: bool = False) -> dict:
-        images, crop = prepare_pair_images(
-            request, fixed_crop=fixed_crop, appearance_noop_prob=self.appearance_noop_prob
-        )
+    def generate_base(
+        self,
+        request: PairRequest,
+        *,
+        fixed_crop: bool = False,
+        prepared_images: tuple[np.ndarray, dict] | None = None,
+        red_gain: float | None = None,
+        blue_gain: float | None = None,
+    ) -> dict:
+        if prepared_images is None:
+            images, crop = prepare_pair_images(
+                request, fixed_crop=fixed_crop, appearance_noop_prob=self.appearance_noop_prob
+            )
+        else:
+            images, crop = prepared_images
         homography, valid_pixels, valid_cells = _geometry_matrix_with_masks(
             request.geometry_seed, self.device, preset=self.geometry_preset
         )
         srgb = torch.from_numpy(images).to(self.device).permute(0, 3, 1, 2).contiguous().float() / 255
         gain_b = request.rgb_gain if request.rgb_gain_b is None else request.rgb_gain_b
         gains = torch.tensor([request.rgb_gain, gain_b], device=self.device, dtype=srgb.dtype)
-        sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=gains)
+        if red_gain is None and blue_gain is None:
+            sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=gains)
+            wb_anchor = None
+        else:
+            rg = CANON_RED_GAIN if red_gain is None else float(red_gain)
+            bg = CANON_BLUE_GAIN if blue_gain is None else float(blue_gain)
+            sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=gains, red_gain=rg, blue_gain=bg)
+            wb_anchor = anchored_white_balance(rg, bg)
+            assert isinstance(wb_anchor, tuple)
         return self._finish_base(
-            srgb, sensor, homography, crop, request.image, precomputed_masks=(valid_pixels, valid_cells)
+            srgb,
+            sensor,
+            homography,
+            crop,
+            request.image,
+            precomputed_masks=(valid_pixels, valid_cells),
+            white_balance=wb_anchor,
         )
 
     @torch.no_grad()
     def apply_noise(self, base: dict, request: PairRequest) -> dict:
         bayer = base["clean_bayer_dn"]
+        if self.dark_raw:
+            noisy = bayer.clone() if request.clean else torch.stack((
+                self.eld.apply(bayer[0], request.ratio_a, request.noise_a_seed, black_level=BLACK_LEVEL, rescale=False),
+                self.eld.apply(bayer[1], request.ratio_b, request.noise_b_seed, black_level=BLACK_LEVEL, rescale=False),
+            ))
+            if self.input_contract == "v1":
+                p = normalize_packed(pack_bayer_dn(noisy), black_level=BLACK_LEVEL, white_level=WHITE_LEVEL)
+                ref_idx = 1 if request.contract_ref else 0
+                gain_info = estimate_gain(p[ref_idx : ref_idx + 1], CANON_WB_G_NORM)
+                packed = apply_contract(p, CANON_WB_G_NORM, gain_info["g0"].expand(2))
+                return {**base, "packed": packed, "noisy_bayer_dn": noisy,
+                        "ratios": (request.ratio_a, request.ratio_b),
+                        "contract_g0": float(gain_info["g0"].item())}
+            return {**base, "noisy_bayer_dn": noisy, "ratios": (request.ratio_a, request.ratio_b)}
+        if self.eld_black_level_fix:
+            noisy = bayer.clone() if request.clean else torch.stack((
+                self.eld.apply(bayer[0], request.ratio_a, request.noise_a_seed, black_level=BLACK_LEVEL, rescale=True),
+                self.eld.apply(bayer[1], request.ratio_b, request.noise_b_seed, black_level=BLACK_LEVEL, rescale=True),
+            ))
+            return {**base, "packed": pack_student(noisy), "noisy_bayer_dn": noisy,
+                    "ratios": (request.ratio_a, request.ratio_b)}
         noisy = bayer.clone() if request.clean else torch.stack((
             self.eld.apply(bayer[0], request.ratio_a, request.noise_a_seed),
             self.eld.apply(bayer[1], request.ratio_b, request.noise_b_seed),
@@ -372,6 +622,7 @@ class PairGenerator:
         *,
         prepared_images: list[tuple[np.ndarray, dict]] | None = None,
         fixed_crop: bool = False,
+        return_clean_packed: bool = False,
     ) -> dict:
         """Batched GPU synthesis for a microbatch of pairs; mathematically identical to generate()."""
         if prepared_images is None:
@@ -394,7 +645,35 @@ class PairGenerator:
             device=self.device,
             dtype=srgb.dtype,
         )
-        sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=rgb_gains)
+        wb_samples: list[tuple[float, float, bool]] | None = None
+        wb_train: torch.Tensor | None = None
+        if self.wb_random_prob > 0.0:
+            wb_samples = [
+                sample_online_wb(
+                    req.crop_seed,
+                    req.appearance_a_seed,
+                    wb_random_prob=self.wb_random_prob,
+                    wb_red_range=self.wb_red_range,
+                    wb_blue_range=self.wb_blue_range,
+                )
+                for req in requests
+            ]
+            red_gains = torch.tensor(
+                [wb_r for wb_r, _, _ in wb_samples for _ in range(2)],
+                device=self.device,
+                dtype=srgb.dtype,
+            )
+            blue_gains = torch.tensor(
+                [wb_b for _, wb_b, _ in wb_samples for _ in range(2)],
+                device=self.device,
+                dtype=srgb.dtype,
+            )
+            wb_train_raw = anchored_white_balance(red_gains, blue_gains)
+            assert isinstance(wb_train_raw, torch.Tensor)
+            wb_train = wb_train_raw
+            sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=rgb_gains, red_gain=red_gains, blue_gain=blue_gains)
+        else:
+            sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=rgb_gains)
 
         ones = torch.ones((b, 1, HEIGHT, WIDTH), device=self.device, dtype=srgb.dtype)
         warped = kornia.geometry.transform.warp_perspective(
@@ -407,10 +686,70 @@ class PairGenerator:
         sensor = sensor.clone()
         srgb[1::2] = warped[:, 0:3]
         sensor[1::2] = warped[:, 3:6] + (1.0 - warped[:, 6:7]) * BLACK_LEVEL
+        gray_srgb = kornia.color.rgb_to_grayscale(srgb)
+
+        valid_pixels_corr: torch.Tensor | None = None
+        hdr_pairs = 0
+        hdr_sat_pixels: torch.Tensor | None = None
+        hdr_valid_pixels: torch.Tensor | None = None
+        if self.hdr_prob > 0.0:
+            orig_valid_pixels = valid_pixels
+            orig_valid_cells = valid_cells
+            homographies_np = homographies.detach().cpu().numpy()
+            sat_masks = torch.zeros((2 * b, 1, HEIGHT, WIDTH), device=self.device, dtype=torch.bool)
+            sensor_hdr = sensor.clone()
+            for i, req in enumerate(requests):
+                hdr_p = sample_online_hdr_params(
+                    req.crop_seed,
+                    req.geometry_seed,
+                    homographies_np[i],
+                    hdr_prob=self.hdr_prob,
+                    height=HEIGHT,
+                    width=WIDTH,
+                )
+                if hdr_p is None:
+                    continue
+                hdr_pairs += 1
+                lmap_a = render_moffat_lmap(hdr_p["a_a"], hdr_p["lights_a"], device=self.device, dtype=sensor.dtype)
+                lmap_b = render_moffat_lmap(hdr_p["a_b"], hdr_p["lights_b"], device=self.device, dtype=sensor.dtype)
+                for offset, lmap_v, ratio_raw in ((0, lmap_a, req.ratio_a), (1, lmap_b, req.ratio_b)):
+                    v = 2 * i + offset
+                    r_v = 1.0 if req.clean else float(ratio_raw)
+                    sig_clean = (sensor[v] - BLACK_LEVEL).clamp_min(0.0)
+                    sig_exposed = (sig_clean * lmap_v.unsqueeze(0)) / r_v
+                    adc_sat = sig_exposed.amax(dim=0, keepdim=True) >= SIGNAL_RANGE
+                    sig_sat = sig_exposed.clamp_max(SIGNAL_RANGE)
+                    if self.hdr_glare_cap > 0.0:
+                        sig_norm = (sig_sat * r_v) / SIGNAL_RANGE
+                        if wb_train is not None:
+                            w_r, w_g, w_b = wb_train[v, 0], wb_train[v, 1], wb_train[v, 3]
+                        else:
+                            w_r, w_g, w_b = WHITE_BALANCE[0], WHITE_BALANCE[1], WHITE_BALANCE[3]
+                        lum_pre_knee = 0.25 * (w_r * sig_norm[0] + 2.0 * w_g * sig_norm[1] + w_b * sig_norm[2])
+                        sat_masks[v] = adc_sat | (lum_pre_knee.unsqueeze(0) >= self.hdr_glare_cap)
+                    else:
+                        sat_masks[v] = adc_sat
+                    sensor_hdr[v] = sig_sat * r_v + BLACK_LEVEL
+            sensor = sensor_hdr
+            cell_sat_frac = F.avg_pool2d(sat_masks.float(), 8, 8)[:, 0]
+            dead_cells = cell_sat_frac > 0.5
+            cand_cells = orig_valid_cells & (~dead_cells)
+            keep_cand = cand_cells.flatten(1).sum(dim=1) >= 16
+            valid_cells = torch.where(keep_cand[:, None, None], cand_cells, orig_valid_cells)
+            applied_dead_cells = dead_cells & keep_cand[:, None, None]
+            dead_pixels = applied_dead_cells[:, None].repeat_interleave(8, dim=2).repeat_interleave(8, dim=3)
+            valid_pixels_corr = orig_valid_pixels & (~dead_pixels)
+            hdr_sat_pixels = (sat_masks & orig_valid_pixels).sum()
+            hdr_valid_pixels = orig_valid_pixels.sum()
 
         bayer = sample_bayer(sensor)
-        gray_srgb = kornia.color.rgb_to_grayscale(srgb)
-        c_gray = clean_gray(sensor)
+        use_contract = self.input_contract == "v1"
+        if use_contract:
+            c_gray = None
+        elif wb_train is not None:
+            c_gray = clean_gray(sensor, white_balance=wb_train).clamp_max(1.0)
+        else:
+            c_gray = clean_gray(sensor)
 
         noisy_views = []
         ratios: list[float] = []
@@ -418,13 +757,94 @@ class PairGenerator:
             if req.clean:
                 noisy_views.append(bayer[2 * i].clone())
                 noisy_views.append(bayer[2 * i + 1].clone())
+            elif self.dark_raw:
+                noisy_views.append(
+                    self.eld.apply(bayer[2 * i], req.ratio_a, req.noise_a_seed, black_level=BLACK_LEVEL, rescale=False)
+                )
+                noisy_views.append(
+                    self.eld.apply(bayer[2 * i + 1], req.ratio_b, req.noise_b_seed, black_level=BLACK_LEVEL, rescale=False)
+                )
+            elif self.eld_black_level_fix:
+                noisy_views.append(
+                    self.eld.apply(bayer[2 * i], req.ratio_a, req.noise_a_seed, black_level=BLACK_LEVEL, rescale=True)
+                )
+                noisy_views.append(
+                    self.eld.apply(bayer[2 * i + 1], req.ratio_b, req.noise_b_seed, black_level=BLACK_LEVEL, rescale=True)
+                )
             else:
                 noisy_views.append(self.eld.apply(bayer[2 * i], req.ratio_a, req.noise_a_seed))
                 noisy_views.append(self.eld.apply(bayer[2 * i + 1], req.ratio_b, req.noise_b_seed))
             ratios.extend((req.ratio_a, req.ratio_b))
         noisy = torch.stack(noisy_views, dim=0)
-        return {
-            "packed": pack_student(noisy),
+        contract_stats = None
+        if use_contract:
+            p = normalize_packed(pack_bayer_dn(noisy), black_level=BLACK_LEVEL, white_level=WHITE_LEVEL)
+            ref_indices = torch.tensor(
+                [2 * i + (1 if req.contract_ref else 0) for i, req in enumerate(requests)],
+                device=self.device,
+                dtype=torch.long,
+            )
+            gain_info = estimate_gain(p[ref_indices], CANON_WB_G_NORM)
+            g0_pairs = gain_info["g0"]
+            g0_views = g0_pairs.repeat_interleave(2)
+            packed, knee_stats = apply_contract(p, CANON_WB_G_NORM, g0_views, return_stats=True)
+            view_ratios = torch.tensor(
+                [1.0 if req.clean else r for req in requests for r in (req.ratio_a, req.ratio_b)],
+                device=self.device,
+                dtype=sensor.dtype,
+            ).view(-1, 1, 1, 1)
+            p_clean_4ch = ((sensor[:, (0, 1, 1, 2)] - BLACK_LEVEL) / SIGNAL_RANGE) / view_ratios
+            contracted_clean = apply_contract(p_clean_4ch, CANON_WB_G_NORM, g0_views)
+            c_gray = (
+                0.299 * contracted_clean[:, 0:1]
+                + 0.587 * 0.5 * (contracted_clean[:, 1:2] + contracted_clean[:, 2:3])
+                + 0.114 * contracted_clean[:, 3:4]
+            )
+            quantiles = torch.quantile(packed.reshape(-1), packed.new_tensor([0.50, 0.99]))
+            valid_packed = valid_pixels[:, 0, 0::2, 0::2]
+            view_p50 = torch.stack([
+                torch.median(packed[v][:, valid_packed[v]])
+                if valid_packed[v].any()
+                else torch.median(packed[v])
+                for v in range(2 * b)
+            ])
+            nonref_indices = torch.tensor(
+                [2 * i + (0 if req.contract_ref else 1) for i, req in enumerate(requests)],
+                device=self.device,
+                dtype=torch.long,
+            )
+            ref_p50 = view_p50[ref_indices]
+            nonref_p50 = view_p50[nonref_indices]
+            nonref_ref_p50_ratio = nonref_p50 / ref_p50.clamp_min(1e-4)
+            ref_ratios = [
+                1.0 if req.clean else (req.ratio_b if req.contract_ref else req.ratio_a)
+                for req in requests
+            ]
+            contract_stats = {
+                "ref_ratios": ref_ratios,
+                "g0": g0_pairs,
+                "g_sig": gain_info["g_sig"],
+                "g_noise": gain_info["g_noise"],
+                "knee_active_pixels": knee_stats["knee_active_pixels"],
+                "knee_total_pixels": knee_stats["knee_total_pixels"],
+                "p50": quantiles[0],
+                "p99": quantiles[1],
+                "ref_p50": ref_p50,
+                "nonref_p50": nonref_p50,
+                "nonref_ref_p50_ratio": nonref_ref_p50_ratio,
+            }
+        else:
+            packed = pack_student(noisy, white_balance=wb_train) if wb_train is not None else pack_student(noisy)
+        valid_pixels_gray: torch.Tensor | None = None
+        knee_active_mask: torch.Tensor | None = None
+        if not use_contract and self.student_soft_knee < 1.0:
+            packed, knee_active_mask = apply_student_soft_knee(packed, self.student_soft_knee)
+            assert c_gray is not None
+            cand_gray = valid_pixels & (c_gray <= self.student_soft_knee)
+            keep_gray = cand_gray.flatten(1).sum(dim=1) >= 64
+            valid_pixels_gray = torch.where(keep_gray[:, None, None, None], cand_gray, valid_pixels)
+        batch = {
+            "packed": packed,
             "clean_gray": c_gray,
             "valid_cells": valid_cells,
             "valid_pixels": valid_pixels,
@@ -432,3 +852,38 @@ class PairGenerator:
             "homographies": homographies,
             "ratios": ratios,
         }
+        if valid_pixels_corr is not None:
+            batch["valid_pixels_corr"] = valid_pixels_corr
+        if valid_pixels_gray is not None:
+            batch["valid_pixels_gray"] = valid_pixels_gray
+        if self.hdr_prob > 0.0 or self.student_soft_knee < 1.0:
+            batch["hdr_stats"] = {
+                "hdr_pairs": hdr_pairs,
+                "total_pairs": b,
+                "hdr_sat_pixels": hdr_sat_pixels,
+                "hdr_valid_pixels": hdr_valid_pixels,
+                "knee_active_pixels": knee_active_mask.sum() if knee_active_mask is not None else None,
+                "knee_total_pixels": int(knee_active_mask.numel()) if knee_active_mask is not None else 0,
+            }
+        if wb_samples is not None:
+            batch["wb_stats"] = {
+                "randomized_pairs": sum(1 for _, _, flag in wb_samples if flag),
+                "total_pairs": b,
+                "wb_red": [float(wb_r) for wb_r, _, _ in wb_samples],
+                "wb_blue": [float(wb_b) for _, wb_b, _ in wb_samples],
+            }
+        if contract_stats is not None:
+            batch["contract_stats"] = contract_stats
+        if return_clean_packed:
+            if use_contract:
+                p_clean_packed = (
+                    normalize_packed(pack_bayer_dn(bayer), black_level=BLACK_LEVEL, white_level=WHITE_LEVEL)
+                    / view_ratios
+                )
+                batch["clean_packed"] = apply_contract(p_clean_packed, CANON_WB_G_NORM, g0_views)
+            else:
+                clean_p = pack_student(bayer, white_balance=wb_train) if wb_train is not None else pack_student(bayer)
+                if self.student_soft_knee < 1.0:
+                    clean_p, _ = apply_student_soft_knee(clean_p, self.student_soft_knee)
+                batch["clean_packed"] = clean_p
+        return batch

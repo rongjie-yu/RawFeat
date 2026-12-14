@@ -29,6 +29,7 @@ from .checkpoint import (
     write_json,
 )
 from .config import load_config
+from .contract import CONTRACT_V1
 from .correspondences import sample_correspondences
 from .data import PairGenerator, PairRequest, image_paths, prepare_pair_images
 from .features import extract_keypoints_numpy
@@ -36,7 +37,7 @@ from .losses import pair_losses
 from .model import RawFeatureExtractor
 from .noise import CanonELD
 from .runtime import configure_fp32
-from .schedules import matching_coefficient, sample_ratio, update_schedule
+from .schedules import distill_coefficient, matching_coefficient, ratio_limit, sample_ratio, update_schedule
 from .sensor import sample_rgb_gain
 from .teacher import load_teacher, teacher_logits_only
 from .validation import evaluate
@@ -128,6 +129,7 @@ def set_training_mode(model: RawFeatureExtractor, config: dict[str, Any], step: 
     sched = update_schedule(step, config["schedule"])
     active = sched["matching_weight"] > 0
     frozen = sched.get("backbone_frozen", False)
+    has_dual_skip = getattr(model, "s2_skip_mode", "none") == "dual"
     if frozen:
         model.eval()
         model.requires_grad_(False)
@@ -135,6 +137,9 @@ def set_training_mode(model: RawFeatureExtractor, config: dict[str, Any], step: 
             p.grad = None
         model.descriptor.train(True)
         model.descriptor.requires_grad_(True)
+        if has_dual_skip:
+            model.descriptor_skip.train(True)
+            model.descriptor_skip.requires_grad_(True)
     else:
         model.train(True)
         model.requires_grad_(True)
@@ -143,6 +148,23 @@ def set_training_mode(model: RawFeatureExtractor, config: dict[str, Any], step: 
         if not active:
             for p in model.descriptor.parameters():
                 p.grad = None
+        if has_dual_skip:
+            model.descriptor_skip.train(active)
+            model.descriptor_skip.requires_grad_(active)
+            if not active:
+                for p in model.descriptor_skip.parameters():
+                    p.grad = None
+
+
+@torch.no_grad()
+def clean_descriptor_targets(model: RawFeatureExtractor, clean_packed: torch.Tensor) -> torch.Tensor:
+    was_training = [(module, module.training) for module in model.modules()]
+    model.eval()
+    try:
+        return model(clean_packed, compute_descriptors=True)["descriptors"].detach()
+    finally:
+        for module, mode in was_training:
+            module.training = mode
 
 
 def training_request(
@@ -155,15 +177,39 @@ def training_request(
     rng = np.random.default_rng(np.random.SeedSequence([seed, sample_number]))
     image = str(paths[int(rng.integers(len(paths)))])
     values = rng.integers(0, 2**31 - 1, size=8).tolist()
-    ratio_a = sample_ratio(step, float(rng.random()), config["schedule"])
-    ratio_b = sample_ratio(step, float(rng.random()), config["schedule"])
+    u_a = float(rng.random())
+    u_b = float(rng.random())
+    joint_prob = float(config.get("joint_high_noise_prob", 0.0))
+    tie_prob = float(config.get("ratio_tie_prob", 0.0))
+    if joint_prob > 0.0 and tie_prob > 0.0:
+        raise ValueError("ratio_tie_prob and joint_high_noise_prob cannot both be > 0")
+    schedule = config["schedule"]
+    joint = False
+    if joint_prob > 0.0:
+        u_joint = float(rng.random())
+        r_lim = ratio_limit(step, schedule)
+        r_min = float(config.get("joint_high_noise_min", 32.0))
+        joint = r_lim > r_min and u_joint < joint_prob
+    elif tie_prob > 0.0:
+        u_tie = float(rng.random())
+        if u_tie < tie_prob:
+            u_b = u_a
+    if joint:
+        log_min = math.log(r_min)
+        log_span = math.log(r_lim) - log_min
+        ratio_a = math.exp(log_min + u_a * log_span)
+        ratio_b = math.exp(log_min + u_b * log_span)
+    else:
+        ratio_a = sample_ratio(step, u_a, schedule)
+        ratio_b = sample_ratio(step, u_b, schedule)
+    contract_ref = int(rng.integers(2)) if config.get("input_contract", "none") == "v1" else 0
     if config.get("independent_rgb_gain", False):
         gain_seeds = np.random.SeedSequence([values[7], 1]).generate_state(2, dtype=np.uint32)
         rgb_gain = sample_rgb_gain(int(gain_seeds[0]), mean=0.75, std=0.25, min_inv_gain=0.15, max_inv_gain=1.25)
         rgb_gain_b = sample_rgb_gain(int(gain_seeds[1]), mean=0.75, std=0.25, min_inv_gain=0.15, max_inv_gain=1.25)
-        return PairRequest(image, *values[:6], ratio_a, ratio_b, rgb_gain=rgb_gain, rgb_gain_b=rgb_gain_b), values[6]
+        return PairRequest(image, *values[:6], ratio_a, ratio_b, rgb_gain=rgb_gain, rgb_gain_b=rgb_gain_b, contract_ref=contract_ref), values[6]
     rgb_gain = sample_rgb_gain(values[7])
-    return PairRequest(image, *values[:6], ratio_a, ratio_b, rgb_gain=rgb_gain), values[6]
+    return PairRequest(image, *values[:6], ratio_a, ratio_b, rgb_gain=rgb_gain, contract_ref=contract_ref), values[6]
 
 
 def point_pairs(teacher_features: list[dict[str, torch.Tensor]], pair: dict[str, Any], seed: int, device: torch.device):
@@ -263,40 +309,66 @@ def make_microbatch(
     else:
         requests, corr_seeds, prepared_images = prefetched
 
-    generated = generator.generate_batch(requests, prepared_images=prepared_images)
+    clean_options = {"return_clean_packed": True} if distill_coefficient(step, config["schedule"]) > 0 else {}
+    generated = generator.generate_batch(requests, prepared_images=prepared_images, **clean_options)
     matches: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     counts: list[dict[str, int]] = []
+    corr_valid = generated.get("valid_pixels_corr", generated["valid_pixels"])
     with torch.no_grad():
         logits = teacher_logits_only(teacher, generated["srgb_gray"])
         if active:
-            keypoints = extract_keypoints_numpy(logits, valid=generated["valid_pixels"][:, 0])
-            valid_np = generated["valid_pixels"][:, 0].cpu().numpy()
+            keypoints = extract_keypoints_numpy(logits, valid=corr_valid[:, 0])
+            valid_np = corr_valid[:, 0].cpu().numpy()
+            orig_valid_np = (
+                generated["valid_pixels"][:, 0].cpu().numpy()
+                if "valid_pixels_corr" in generated
+                else valid_np
+            )
             homographies_np = generated["homographies"].cpu().numpy()
             matches = []
             for i, corr_seed in enumerate(corr_seeds):
-                a, b, count = sample_correspondences(
-                    keypoints[2 * i],
-                    keypoints[2 * i + 1],
-                    homographies_np[i],
-                    valid_np[2 * i],
-                    valid_np[2 * i + 1],
-                    np.random.default_rng(corr_seed),
-                )
+                try:
+                    a, b, count = sample_correspondences(
+                        keypoints[2 * i],
+                        keypoints[2 * i + 1],
+                        homographies_np[i],
+                        valid_np[2 * i],
+                        valid_np[2 * i + 1],
+                        np.random.default_rng(corr_seed),
+                    )
+                except ValueError:
+                    if "valid_pixels_corr" not in generated:
+                        raise
+                    fb_kp = extract_keypoints_numpy(
+                        logits[2 * i : 2 * i + 2],
+                        valid=generated["valid_pixels"][2 * i : 2 * i + 2, 0],
+                    )
+                    a, b, count = sample_correspondences(
+                        fb_kp[0],
+                        fb_kp[1],
+                        homographies_np[i],
+                        orig_valid_np[2 * i],
+                        orig_valid_np[2 * i + 1],
+                        np.random.default_rng(corr_seed),
+                    )
                 matches.append((
                     torch.from_numpy(a).to(device, non_blocking=True),
                     torch.from_numpy(b).to(device, non_blocking=True),
                 ))
                 counts.append(count)
 
+    gray_valid_pixels = generated.get("valid_pixels_gray", generated["valid_pixels"])
     batch: dict[str, Any] = {
         "packed": generated["packed"],
         "clean_gray": generated["clean_gray"],
         "valid_cells": generated["valid_cells"],
-        "valid_pixels": generated["valid_pixels"],
+        "valid_pixels": gray_valid_pixels,
         "teacher_logits": logits,
         "matches": matches,
         "ratios": generated["ratios"],
     }
+    if "clean_packed" in generated:
+        batch["clean_packed"] = generated["clean_packed"]
     vc_sum = batch["valid_cells"].sum()
     vp_sum = batch["valid_pixels"].sum()
     measured = {
@@ -306,6 +378,9 @@ def make_microbatch(
         "uniform_points": sum(c["uniform"] for c in counts) if active else None,
         "valid_cells": int(vc_sum) if sync_counts else vc_sum,
         "valid_pixels": int(vp_sum) if sync_counts else vp_sum,
+        "contract_stats": generated.get("contract_stats"),
+        "hdr_stats": generated.get("hdr_stats"),
+        "wb_stats": generated.get("wb_stats"),
     }
     return batch, measured
 
@@ -387,13 +462,23 @@ def recalibrate_bn(
     batch_pairs = int(config["batch_pairs"])
     noop_prob = float(config.get("appearance_noop_prob", 0.70))
     indep_gain = bool(config.get("independent_rgb_gain", False))
+    use_contract = config.get("input_contract", "none") == "v1"
+    tie_prob = float(config.get("ratio_tie_prob", 0.0))
     for start in range(0, len(indices), batch_pairs):
         reqs = []
         for offset, idx in enumerate(indices[start : start + batch_pairs]):
             seeds = rng.integers(0, 2**31 - 1, size=7).tolist()
             is_clean = ((start + offset) % 10 == 0)
-            ra = 1.0 if is_clean else math.exp(float(rng.random()) * math.log(100.0))
-            rb = 1.0 if is_clean else math.exp(float(rng.random()) * math.log(100.0))
+            if is_clean:
+                ra = rb = 1.0
+            else:
+                u_a = float(rng.random())
+                u_b = float(rng.random())
+                if tie_prob > 0.0 and float(rng.random()) < tie_prob:
+                    u_b = u_a
+                ra = math.exp(u_a * math.log(100.0))
+                rb = math.exp(u_b * math.log(100.0))
+            contract_ref = int(rng.integers(2)) if use_contract else 0
             if indep_gain:
                 gseeds = np.random.SeedSequence([seeds[6], 1]).generate_state(2, dtype=np.uint32)
                 ga = sample_rgb_gain(int(gseeds[0]), mean=0.75, std=0.25, min_inv_gain=0.15, max_inv_gain=1.25)
@@ -401,7 +486,10 @@ def recalibrate_bn(
             else:
                 ga = sample_rgb_gain(seeds[6])
                 gb = None
-            reqs.append(PairRequest(str(paths[int(idx)]), *seeds[:6], ra, rb, clean=is_clean, rgb_gain=ga, rgb_gain_b=gb))
+            reqs.append(PairRequest(
+                str(paths[int(idx)]), *seeds[:6], ra, rb, clean=is_clean,
+                rgb_gain=ga, rgb_gain_b=gb, contract_ref=contract_ref,
+            ))
         prepared = [prepare_pair_images(r, appearance_noop_prob=noop_prob) for r in reqs]
         generated = generator.generate_batch(reqs, prepared_images=prepared)
         recalibrated(generated["packed"].to(device), compute_descriptors=True)
@@ -445,14 +533,31 @@ def train(
     torch.cuda.manual_seed_all(config["seed"])
 
     paths = training_paths(config)
-    student = RawFeatureExtractor(bn_momentum=float(config.get("bn_momentum", 0.1))).to(device)
+    student = RawFeatureExtractor(
+        bn_momentum=float(config.get("bn_momentum", 0.1)),
+        s2_skip_mode=str(config.get("s2_skip_mode", "none")),
+    ).to(device)
     optimizer = make_optimizer(student, config)
     teacher = load_teacher(config["superpoint_repo"], device)
+    input_contract = str(config.get("input_contract", "none"))
+    eld_black_level_fix = bool(config.get("eld_black_level_fix", False))
+    hdr_prob = float(config.get("hdr_prob", 0.0))
+    hdr_glare_cap = float(config.get("hdr_glare_cap", 0.0))
+    student_soft_knee = float(config.get("student_soft_knee", 1.0))
+    wb_random_prob = float(config.get("wb_random_prob", 0.0))
     generator = PairGenerator(
         CanonELD(config["eld_calibration"]),
         device,
         geometry_preset=str(config.get("geometry_preset", "v2")),
         appearance_noop_prob=float(config.get("appearance_noop_prob", 0.70)),
+        input_contract=input_contract,
+        eld_black_level_fix=eld_black_level_fix,
+        hdr_prob=hdr_prob,
+        hdr_glare_cap=hdr_glare_cap,
+        student_soft_knee=student_soft_knee,
+        wb_random_prob=wb_random_prob,
+        wb_red_range=config.get("wb_red_range", [1.10, 2.60]),
+        wb_blue_range=config.get("wb_blue_range", [1.10, 4.00]),
     )
 
     step, clipped_count, best, validation = 0, 0, {"det": None, "geometry": None}, None
@@ -488,6 +593,7 @@ def train(
     effective_batch = config["batch_pairs"] * config["accumulation"]
     accumulation = config["accumulation"]
     grad_clip = float(config["gradient_clip"])
+    high_noise_min = float(config.get("joint_high_noise_min", 32.0))
     det_updates = config["schedule"]["detection_updates"]
     desc_warmup = config["schedule"].get("descriptor_warmup", 0)
     boundaries = {
@@ -531,7 +637,7 @@ def train(
 
             loss_tensors: dict[str, torch.Tensor | None] = {
                 name: None
-                for name in ("det", "occupancy", "position", "gray", "match", "total", "teacher_mass", "position_scale")
+                for name in ("det", "occupancy", "position", "gray", "match", "distill", "total", "teacher_mass", "position_scale")
             }
             counts: dict[str, int | None] = {
                 k: None if k in ("correspondences", "teacher_points", "uniform_points") and schedule["matching_weight"] == 0 else 0
@@ -540,6 +646,27 @@ def train(
             valid_cells_total: torch.Tensor | None = None
             valid_pixels_total: torch.Tensor | None = None
             ratios: list[float] = []
+            contract_ref_ratios: list[float] = []
+            contract_g0_list: list[torch.Tensor] = []
+            contract_g_sig_list: list[torch.Tensor] = []
+            contract_g_noise_list: list[torch.Tensor] = []
+            contract_knee_active: torch.Tensor | None = None
+            contract_knee_total = 0
+            contract_p50_list: list[torch.Tensor] = []
+            contract_p99_list: list[torch.Tensor] = []
+            contract_ref_p50_list: list[torch.Tensor] = []
+            contract_nonref_p50_list: list[torch.Tensor] = []
+            contract_p50_ratio_list: list[torch.Tensor] = []
+            hdr_pairs_total = 0
+            hdr_total_pairs = 0
+            hdr_sat_pixels_total: torch.Tensor | None = None
+            hdr_valid_pixels_total: torch.Tensor | None = None
+            soft_knee_active_total: torch.Tensor | None = None
+            soft_knee_total_pixels = 0
+            wb_rand_pairs_total = 0
+            wb_total_pairs = 0
+            wb_red_all: list[float] = []
+            wb_blue_all: list[float] = []
             probe = completed == 1 or completed in boundaries or completed % config["probe_interval"] == 0
             batches = []
 
@@ -553,6 +680,9 @@ def train(
                 if probe:
                     batches.append(batch)
                 out = student(batch["packed"], compute_descriptors=schedule["matching_weight"] > 0)
+                clean_desc = None
+                if schedule["distill_weight"] > 0:
+                    clean_desc = clean_descriptor_targets(student, batch["clean_packed"])
                 losses = pair_losses(
                     out,
                     batch["teacher_logits"],
@@ -568,6 +698,8 @@ def train(
                     gray_min_ratio_weight=float(config.get("gray_min_ratio_weight", 0.2)),
                     backbone_frozen=bool(schedule.get("backbone_frozen", False)),
                     check_valid=False,
+                    clean_descriptors=clean_desc,
+                    distill_weight=schedule["distill_weight"],
                 )
                 (losses["total"] / accumulation).backward()
                 for name in loss_tensors:
@@ -583,6 +715,40 @@ def train(
                 vp = observed["valid_pixels"]
                 valid_cells_total = vc if valid_cells_total is None else (valid_cells_total + vc)
                 valid_pixels_total = vp if valid_pixels_total is None else (valid_pixels_total + vp)
+                cs = observed.get("contract_stats")
+                if cs is not None:
+                    contract_ref_ratios.extend(cs["ref_ratios"])
+                    contract_g0_list.append(cs["g0"])
+                    contract_g_sig_list.append(cs["g_sig"])
+                    contract_g_noise_list.append(cs["g_noise"])
+                    ka = cs["knee_active_pixels"]
+                    contract_knee_active = ka if contract_knee_active is None else (contract_knee_active + ka)
+                    contract_knee_total += int(cs["knee_total_pixels"])
+                    contract_p50_list.append(cs["p50"])
+                    contract_p99_list.append(cs["p99"])
+                    if "ref_p50" in cs:
+                        contract_ref_p50_list.append(cs["ref_p50"])
+                        contract_nonref_p50_list.append(cs["nonref_p50"])
+                        contract_p50_ratio_list.append(cs["nonref_ref_p50_ratio"])
+                hs = observed.get("hdr_stats")
+                if hs is not None:
+                    hdr_pairs_total += int(hs["hdr_pairs"])
+                    hdr_total_pairs += int(hs["total_pairs"])
+                    if hs["hdr_sat_pixels"] is not None:
+                        sp = hs["hdr_sat_pixels"]
+                        vp_h = hs["hdr_valid_pixels"]
+                        hdr_sat_pixels_total = sp if hdr_sat_pixels_total is None else (hdr_sat_pixels_total + sp)
+                        hdr_valid_pixels_total = vp_h if hdr_valid_pixels_total is None else (hdr_valid_pixels_total + vp_h)
+                    if hs["knee_active_pixels"] is not None:
+                        kp = hs["knee_active_pixels"]
+                        soft_knee_active_total = kp if soft_knee_active_total is None else (soft_knee_active_total + kp)
+                        soft_knee_total_pixels += int(hs["knee_total_pixels"])
+                ws = observed.get("wb_stats")
+                if ws is not None:
+                    wb_rand_pairs_total += int(ws["randomized_pairs"])
+                    wb_total_pairs += int(ws["total_pairs"])
+                    wb_red_all.extend(ws["wb_red"])
+                    wb_blue_all.extend(ws["wb_blue"])
 
             totals: dict[str, float | None] = {
                 name: None if tensor is None else float(tensor / accumulation)
@@ -600,6 +766,50 @@ def train(
             torch.cuda.synchronize(device)
             seconds = time.perf_counter() - started
 
+            ratio_pairs = list(zip(ratios[::2], ratios[1::2], strict=True))
+            tied_pairs = sum(a == b for a, b in ratio_pairs)
+            contract_log: dict[str, Any] = {}
+            if contract_g0_list:
+                g0_vals = torch.cat(contract_g0_list).detach().cpu().tolist()
+                g_sig_vals = torch.cat(contract_g_sig_list).detach().cpu().tolist()
+                g_noise_vals = torch.cat(contract_g_noise_list).detach().cpu().tolist()
+                g_min_val = float(CONTRACT_V1["g_min"])
+                p50_extra: dict[str, Any] = {}
+                p50_pairs: dict[str, Any] = {}
+                if contract_p50_ratio_list:
+                    ref_p50_vals = torch.cat(contract_ref_p50_list).detach().cpu().tolist()
+                    nonref_p50_vals = torch.cat(contract_nonref_p50_list).detach().cpu().tolist()
+                    p50_ratio_vals = torch.cat(contract_p50_ratio_list).detach().cpu().tolist()
+                    p50_extra = {
+                        "contract_nonref_ref_p50_ratio_mean": float(np.mean(p50_ratio_vals)),
+                        "contract_nonref_ref_p50_ratio_min": float(min(p50_ratio_vals)),
+                        "contract_nonref_ref_p50_ratio_max": float(max(p50_ratio_vals)),
+                    }
+                    p50_pairs = {
+                        "ref_p50": [float(x) for x in ref_p50_vals],
+                        "nonref_p50": [float(x) for x in nonref_p50_vals],
+                        "nonref_ref_p50_ratio": [float(x) for x in p50_ratio_vals],
+                    }
+                contract_log = {
+                    "contract_g0_mean": float(np.mean(g0_vals)),
+                    "contract_g0_min": float(min(g0_vals)),
+                    "contract_g0_max": float(max(g0_vals)),
+                    "contract_g_sig_mean": float(np.mean(g_sig_vals)),
+                    "contract_g_noise_mean": float(np.mean(g_noise_vals)),
+                    "contract_noise_cap_frac": float(np.mean([gn < gs for gn, gs in zip(g_noise_vals, g_sig_vals)])),
+                    "contract_g_min_frac": float(np.mean([g0 <= g_min_val + 1e-7 for g0 in g0_vals])),
+                    "contract_knee_pixel_frac": float(contract_knee_active) / max(1, contract_knee_total),
+                    "contract_input_p50": float(torch.stack(contract_p50_list).mean()),
+                    "contract_input_p99": float(torch.stack(contract_p99_list).mean()),
+                    **p50_extra,
+                    "contract_pairs": {
+                        "ref_ratio": [float(r) for r in contract_ref_ratios],
+                        "g0": [float(x) for x in g0_vals],
+                        "g_sig": [float(x) for x in g_sig_vals],
+                        "g_noise": [float(x) for x in g_noise_vals],
+                        **p50_pairs,
+                    },
+                }
             row = {
                 "step": completed,
                 **schedule,
@@ -609,6 +819,10 @@ def train(
                 "ratio_min": min(ratios),
                 "ratio_mean": float(np.mean(ratios)),
                 "ratio_max": max(ratios),
+                "tied_ratio_pairs": tied_pairs,
+                "tied_ratio_fraction": tied_pairs / len(ratio_pairs),
+                "joint_high_noise_pairs": sum(min(a, b) >= high_noise_min for a, b in ratio_pairs),
+                "both_ge64_pairs": sum(min(a, b) >= 64.0 for a, b in ratio_pairs),
                 "ratio_counts": {
                     label: sum(low <= r < high for r in ratios)
                     for label, low, high in (
@@ -623,6 +837,7 @@ def train(
                 "position_scale": totals["position_scale"],
                 "loss_gray_weighted": float(schedule["gray_weight"]) * float(totals["gray"]),
                 "loss_match_weighted": None if totals["match"] is None else schedule["matching_weight"] * float(totals["match"]),
+                "loss_distill_weighted": None if totals["distill"] is None else schedule["distill_weight"] * totals["distill"],
                 "gradient_norm_before_clip": norm,
                 "clip_factor": min(1.0, grad_clip / (norm + 1e-6)),
                 "clipped": norm > grad_clip,
@@ -632,7 +847,31 @@ def train(
                 "pairs_per_second": effective_batch / seconds,
                 "max_memory_bytes": torch.cuda.max_memory_allocated(device),
                 **counts,
+                **contract_log,
             }
+            if hdr_prob > 0.0:
+                row["hdr_pair_frac"] = hdr_pairs_total / max(1, hdr_total_pairs)
+                row["hdr_sat_pixel_frac"] = (
+                    float(hdr_sat_pixels_total) / max(1, int(hdr_valid_pixels_total))
+                    if hdr_sat_pixels_total is not None and hdr_valid_pixels_total is not None
+                    else 0.0
+                )
+            if student_soft_knee < 1.0:
+                row["soft_knee_pixel_frac"] = (
+                    float(soft_knee_active_total) / max(1, soft_knee_total_pixels)
+                    if soft_knee_active_total is not None
+                    else 0.0
+                )
+            if wb_random_prob > 0.0:
+                row["wb_randomized_frac"] = wb_rand_pairs_total / max(1, wb_total_pairs)
+                row["wb_red_mean"] = float(np.mean(wb_red_all))
+                row["wb_blue_mean"] = float(np.mean(wb_blue_all))
+                row["wb_blue_p90"] = float(np.quantile(wb_blue_all, 0.90))
+            if student.s2_skip_mode == "dual":
+                assert isinstance(student.detector_skip, torch.nn.Sequential)
+                assert isinstance(student.descriptor_skip, torch.nn.Sequential)
+                row["det_skip_gamma_abs_mean"] = float(student.detector_skip[1].weight.detach().abs().mean())
+                row["desc_skip_gamma_abs_mean"] = float(student.descriptor_skip[1].weight.detach().abs().mean())
             scalar_log.write(json.dumps(row, allow_nan=False) + "\n")
             scalar_log.flush()
 
@@ -678,6 +917,10 @@ def train(
                         baseline_summary = config.get("baseline_summary")
                         if baseline_summary and not Path(baseline_summary).is_file():
                             baseline_summary = None
+                        val_contract = config.get("validation_input_contract") or input_contract
+                        val_oracle = eld_black_level_fix and (val_contract == "none")
+                        val_threshold = float(config.get("validation_threshold", 0.005))
+                        val_lowe_ratio = config.get("validation_lowe_ratio")
                         geometry = evaluate(
                             config["validation_manifest"],
                             config["validation_cache"],
@@ -685,6 +928,10 @@ def train(
                             model=tested,
                             baseline_summary=baseline_summary,
                             max_images=config["validation_images"],
+                            input_contract=val_contract,
+                            oracle_rescale=val_oracle,
+                            threshold=val_threshold,
+                            lowe_ratio=val_lowe_ratio,
                         )
                     validation = {"step": completed, "phase": schedule["phase"], "detection": detection, "geometry": geometry}
                     write_json(output / "validation" / f"step_{completed:06d}" / "selection.json", validation)
@@ -765,6 +1012,10 @@ def train(
             baseline_summary = config.get("baseline_summary")
             if baseline_summary and not Path(baseline_summary).is_file():
                 baseline_summary = None
+            val_contract = config.get("validation_input_contract") or input_contract
+            val_oracle = eld_black_level_fix and (val_contract == "none")
+            val_threshold = float(config.get("validation_threshold", 0.005))
+            val_lowe_ratio = config.get("validation_lowe_ratio")
             bn_recal_summary = evaluate(
                 config["validation_manifest"],
                 config["validation_cache"],
@@ -772,6 +1023,10 @@ def train(
                 model=recalibrated,
                 baseline_summary=baseline_summary,
                 max_images=config["validation_images"],
+                input_contract=val_contract,
+                oracle_rescale=val_oracle,
+                threshold=val_threshold,
+                lowe_ratio=val_lowe_ratio,
             )
             print(json.dumps({"event": "bn_recalibration", "step": completed_step, "score": bn_recal_summary["score"]}), flush=True)
         del recalibrated

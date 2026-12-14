@@ -15,6 +15,25 @@ CANON_RED_GAIN = 2020.0 / 1024.0
 CANON_BLUE_GAIN = 1458.0 / 1024.0
 # Normalized by max gain (R) so clean white-balanced student inputs stay in [0, 1].
 WHITE_BALANCE = (1.0, 1024.0 / 2020.0, 1024.0 / 2020.0, 1458.0 / 2020.0)
+WB_ANCHOR = 1.0 / CANON_RED_GAIN
+
+
+def anchored_white_balance(
+    red_gain: float | torch.Tensor,
+    blue_gain: float | torch.Tensor,
+) -> tuple[float, float, float, float] | torch.Tensor:
+    """Construct brightness-anchored 4-channel RGGB white balance WB_ANCHOR * (wb_R, 1, 1, wb_B)."""
+    if isinstance(red_gain, torch.Tensor) or isinstance(blue_gain, torch.Tensor):
+        red_t = torch.as_tensor(red_gain)
+        blue_t = torch.as_tensor(blue_gain, device=red_t.device, dtype=red_t.dtype)
+        ones = torch.ones_like(red_t)
+        return torch.stack((red_t * WB_ANCHOR, ones * WB_ANCHOR, ones * WB_ANCHOR, blue_t * WB_ANCHOR), dim=-1)
+    return (
+        WB_ANCHOR * float(red_gain),
+        WB_ANCHOR,
+        WB_ANCHOR,
+        WB_ANCHOR * float(blue_gain),
+    )
 
 # Standard sRGB -> CIE XYZ (D65) matrix used in Brooks et al., CVPR 2019.
 SRGB_TO_XYZ = (

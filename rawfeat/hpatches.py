@@ -19,7 +19,7 @@ from .baseline import baseline_gray
 from .features import extract_features, score_map
 from .metrics import mutual_nearest, pair_metrics, warp_points
 from .noise import CanonELD, no_noise
-from .sensor import pack_student, sample_bayer, unprocess_to_sensor_rgb
+from .sensor import BLACK_LEVEL, pack_student, sample_bayer, unprocess_to_sensor_rgb
 
 
 HPATCHES_PROTOCOL = "rawfeat.hpatches.synthetic_raw.v1"
@@ -398,14 +398,17 @@ def pipeline_digest() -> str:
 
 
 def cache_identity(manifest_sha256: str, dataset_integrity_sha256: str,
-                   eld_calibration: str | Path) -> dict[str, Any]:
-    return {
+                   eld_calibration: str | Path, *, dark_raw: bool = False) -> dict[str, Any]:
+    identity = {
         "protocol": HPATCHES_PROTOCOL, "recipe": HPATCHES_CACHE_RECIPE,
         "raw_synthesis": "unprocessing.canon5d4", "rgb_gain": 1.0,
         "manifest_sha256": manifest_sha256, "dataset_integrity_sha256": dataset_integrity_sha256,
         "eld_calibration_sha256": file_digest(eld_calibration),
         "conditions": list(CONDITIONS), "dtype": "float32", "target_size": [HPATCHES_HEIGHT, HPATCHES_WIDTH],
     }
+    if dark_raw:
+        identity["noise_mode"] = "dark_raw_v4n"
+    return identity
 
 
 def identity_digest(identity: dict[str, Any]) -> str:
@@ -546,13 +549,14 @@ def build_cache(
     sequence_names: Iterable[str] | None = None,
     batch_images: int = 1,
     force: bool = False,
+    dark_raw: bool = False,
 ) -> dict[str, Any]:
     if device.type != "cuda":
         raise RuntimeError("HPatches Raw cache generation requires CUDA")
     manifest, digest = read_manifest(manifest_path)
     selected_images = iter_manifest_images(manifest, sequence_names)
     cache_root = Path(cache_root)
-    identity = cache_identity(digest, manifest["dataset_integrity_sha256"], eld.calibration)
+    identity = cache_identity(digest, manifest["dataset_integrity_sha256"], eld.calibration, dark_raw=dark_raw)
     identity_path = cache_root / "identity.json"
     cache_root.mkdir(parents=True, exist_ok=True)
     identity_path.write_text(json.dumps(identity, indent=2) + "\n")
@@ -588,7 +592,10 @@ def build_cache(
             else:
                 ratio = int(condition.removeprefix("ratio"))
                 noise_seed = int(image["noise_seeds"][condition])
-                noisy = eld.apply(clean_bayer, ratio, noise_seed)
+                if dark_raw:
+                    noisy = eld.apply(clean_bayer, ratio, noise_seed, black_level=BLACK_LEVEL, rescale=False)
+                else:
+                    noisy = eld.apply(clean_bayer, ratio, noise_seed)
             if noisy.dtype != torch.float32:
                 noisy = noisy.float()
             stored = {

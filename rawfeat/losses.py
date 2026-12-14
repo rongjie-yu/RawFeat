@@ -1,4 +1,4 @@
-"""The three losses specified for a pair of noisy Bayer views."""
+"""Training objectives for pairs of noisy Bayer views."""
 
 from __future__ import annotations
 
@@ -111,6 +111,26 @@ def matching_loss(
     return -(row + column).mean() / 2
 
 
+def descriptor_distill_loss(
+    student_desc: torch.Tensor,
+    clean_desc: torch.Tensor,
+    valid_cells: torch.Tensor,
+    ratios: list[float] | torch.Tensor,
+    *,
+    check_valid: bool = True,
+) -> torch.Tensor:
+    target = clean_desc.detach()
+    cos_dist = 1.0 - (student_desc * target).sum(dim=1)
+    valid_f = valid_cells.to(student_desc.dtype)
+    count = valid_f.sum(dim=(-2, -1))
+    if check_valid and not torch.all(count > 0):
+        raise ValueError("each view must contain valid descriptor cells")
+    per_view = (valid_f * cos_dist).sum(dim=(-2, -1)) / count.clamp_min(1.0)
+    r_t = torch.as_tensor(ratios, device=student_desc.device, dtype=student_desc.dtype).clamp_min(1.0)
+    rw = (torch.log(r_t) / math.log(100.0)).clamp(0.0, 1.0)
+    return (per_view * rw).reshape(-1, 2).mean(dim=1).mean()
+
+
 def pair_losses(
     student: dict[str, torch.Tensor], teacher_logits: torch.Tensor, valid_cells: torch.Tensor,
     clean_gray: torch.Tensor, valid_pixels: torch.Tensor,
@@ -123,6 +143,8 @@ def pair_losses(
     gray_min_ratio_weight: float = 0.2,
     backbone_frozen: bool = False,
     check_valid: bool = True,
+    clean_descriptors: torch.Tensor | None = None,
+    distill_weight: float = 0.0,
 ) -> dict[str, torch.Tensor | None]:
     terms = detection_terms(student['logits'], teacher_logits, valid_cells, check_valid=check_valid)
     occupancy, position = terms['occupancy'].mean(), terms['position_mass'].mean()
@@ -143,6 +165,7 @@ def pair_losses(
             matching_loss(student['descriptors'][2*i], student['descriptors'][2*i+1], a, b, height, width)
             for i, (a, b) in enumerate(correspondences)
         ]).mean()
+    distill = None
     if backbone_frozen:
         if matching is None:
             raise ValueError('backbone_frozen requires active matching loss')
@@ -151,6 +174,13 @@ def pair_losses(
         total = detector + gray_weight * grayscale
         if matching is not None:
             total = total + matching_weight * matching
+        if distill_weight > 0:
+            if clean_descriptors is None or ratios is None:
+                raise ValueError("descriptor distillation requires clean descriptors and noise ratios")
+            distill = descriptor_distill_loss(
+                student['descriptors'], clean_descriptors, valid_cells, ratios, check_valid=check_valid,
+            )
+            total = total + distill_weight * distill
     return {'det': detector, 'occupancy': occupancy, 'position': position,
-            'gray': grayscale, 'match': matching, 'total': total,
+            'gray': grayscale, 'match': matching, 'distill': distill, 'total': total,
             'teacher_mass': terms['teacher_mass'].mean(), 'position_scale': terms['position_scale'].mean()}
