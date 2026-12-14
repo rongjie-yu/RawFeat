@@ -8,6 +8,8 @@ validation_manifest: manifests/coco_val2017_seed2027_sym.json
 output: outputs/smoke_v4
 batch_pairs: 4
 accumulation: 4
+num_workers: 0
+compile: false
 weight_decay: 0.0001
 gradient_clip: 5.0
 bn_momentum: 0.01

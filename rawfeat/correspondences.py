@@ -2,8 +2,123 @@
 
 from __future__ import annotations
 
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+from typing import Any
+
 import cv2
 import numpy as np
+
+
+_CPP_SOURCE = r"""
+#include <cstdint>
+
+extern "C" int64_t filter_pairs_spatial_hash(
+    const float* ca, const float* cb, int64_t n,
+    float* pts_a, float* pts_b,
+    int32_t* head_a, int32_t* head_b,
+    int32_t* next_a, int32_t* next_b,
+    int64_t size, int64_t limit,
+    int64_t grid_w, double inv_cell, double sq
+) {
+    auto too_close = [&](const int32_t* head, const int32_t* nxt, const float* pts, double x, double y) -> bool {
+        int64_t gx = static_cast<int64_t>(x * inv_cell) + 1;
+        int64_t gy = static_cast<int64_t>(y * inv_cell) + 1;
+        for (int64_t dy_c = -1; dy_c <= 1; ++dy_c) {
+            int64_t row = (gy + dy_c) * grid_w + gx;
+            for (int64_t dx_c = -1; dx_c <= 1; ++dx_c) {
+                for (int32_t p = head[row + dx_c]; p >= 0; p = nxt[p]) {
+                    double dx = static_cast<double>(pts[2 * p]) - x;
+                    double dy = static_cast<double>(pts[2 * p + 1]) - y;
+                    if (dx * dx + dy * dy < sq) return true;
+                }
+            }
+        }
+        return false;
+    };
+    for (int64_t i = 0; i < n && size < limit; ++i) {
+        double ax = static_cast<double>(ca[2 * i]);
+        double ay = static_cast<double>(ca[2 * i + 1]);
+        double bx = static_cast<double>(cb[2 * i]);
+        double by = static_cast<double>(cb[2 * i + 1]);
+        if (size && (too_close(head_a, next_a, pts_a, ax, ay) || too_close(head_b, next_b, pts_b, bx, by))) {
+            continue;
+        }
+        pts_a[2 * size] = ca[2 * i];
+        pts_a[2 * size + 1] = ca[2 * i + 1];
+        pts_b[2 * size] = cb[2 * i];
+        pts_b[2 * size + 1] = cb[2 * i + 1];
+        int64_t idx_a = (static_cast<int64_t>(ay * inv_cell) + 1) * grid_w + (static_cast<int64_t>(ax * inv_cell) + 1);
+        int64_t idx_b = (static_cast<int64_t>(by * inv_cell) + 1) * grid_w + (static_cast<int64_t>(bx * inv_cell) + 1);
+        next_a[size] = head_a[idx_a];
+        head_a[idx_a] = static_cast<int32_t>(size);
+        next_b[size] = head_b[idx_b];
+        head_b[idx_b] = static_cast<int32_t>(size);
+        ++size;
+    }
+    return size;
+}
+"""
+
+_CPP_LOCK = threading.Lock()
+_CPP_LOADED = False
+_CPP_FILTER: Any = None
+
+
+def _get_cpp_filter() -> Any:
+    """Compile and cache the tiny C++ spatial-hash inner loop once; return None on failure."""
+    global _CPP_LOADED, _CPP_FILTER
+    if _CPP_LOADED:
+        return _CPP_FILTER
+    with _CPP_LOCK:
+        if _CPP_LOADED:
+            return _CPP_FILTER
+        _CPP_LOADED = True
+        compiler = shutil.which("g++") or shutil.which("c++")
+        if compiler is None:
+            return None
+        try:
+            cache_root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "rawfeat"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256(_CPP_SOURCE.encode()).hexdigest()[:16]
+            so_path = cache_root / f"corr_hash_{digest}.so"
+            if not so_path.is_file():
+                pid = os.getpid()
+                src_tmp = cache_root / f".corr_hash_{digest}_{pid}.cpp"
+                so_tmp = cache_root / f".corr_hash_{digest}_{pid}.so"
+                src_tmp.write_text(_CPP_SOURCE)
+                try:
+                    subprocess.run(
+                        [compiler, "-O3", "-std=c++17", "-shared", "-fPIC", str(src_tmp), "-o", str(so_tmp)],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    os.replace(so_tmp, so_path)
+                finally:
+                    src_tmp.unlink(missing_ok=True)
+                    so_tmp.unlink(missing_ok=True)
+            lib = ctypes.CDLL(str(so_path))
+            fn = lib.filter_pairs_spatial_hash
+            f_ptr = ctypes.POINTER(ctypes.c_float)
+            i32_ptr = ctypes.POINTER(ctypes.c_int32)
+            fn.argtypes = [
+                f_ptr, f_ptr, ctypes.c_int64,
+                f_ptr, f_ptr,
+                i32_ptr, i32_ptr, i32_ptr, i32_ptr,
+                ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_int64, ctypes.c_double, ctypes.c_double,
+            ]
+            fn.restype = ctypes.c_int64
+            _CPP_FILTER = fn
+        except Exception:
+            _CPP_FILTER = None
+        return _CPP_FILTER
 
 
 def _warp(points: np.ndarray, homography: np.ndarray) -> np.ndarray:
@@ -22,6 +137,8 @@ def sample_correspondences(
     max_points: int = 512,
     teacher_fraction: float = 0.75,
     min_spacing: float = 8.0,
+    *,
+    _use_cpp: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
     """Return corresponding float pixel positions, without rounding descriptor locations."""
     height, width = valid_a.shape
@@ -38,36 +155,52 @@ def sample_correspondences(
     inv_cell = 1.0 / cell
     grid_w = int(width * inv_cell) + 3
     grid_h = int(height * inv_cell) + 3
-    grid_a: list[list[tuple[float, float]] | None] = [None] * (grid_w * grid_h)
-    grid_b: list[list[tuple[float, float]] | None] = [None] * (grid_w * grid_h)
+    cpp_fn = _get_cpp_filter() if _use_cpp else None
 
-    def too_close(grid: list[list[tuple[float, float]] | None], x: float, y: float) -> bool:
-        gx = int(x * inv_cell) + 1
-        gy = int(y * inv_cell) + 1
-        row_prev = (gy - 1) * grid_w + gx
-        row_curr = gy * grid_w + gx
-        row_next = (gy + 1) * grid_w + gx
-        for idx in (
-            row_prev - 1, row_prev, row_prev + 1,
-            row_curr - 1, row_curr, row_curr + 1,
-            row_next - 1, row_next, row_next + 1,
-        ):
+    if cpp_fn is not None:
+        head_a = np.full(grid_w * grid_h, -1, dtype=np.int32)
+        head_b = np.full(grid_w * grid_h, -1, dtype=np.int32)
+        next_a = np.empty(max_points, dtype=np.int32)
+        next_b = np.empty(max_points, dtype=np.int32)
+        f_ptr = ctypes.POINTER(ctypes.c_float)
+        i32_ptr = ctypes.POINTER(ctypes.c_int32)
+        pts_a_p = points_a.ctypes.data_as(f_ptr)
+        pts_b_p = points_b.ctypes.data_as(f_ptr)
+        head_a_p = head_a.ctypes.data_as(i32_ptr)
+        head_b_p = head_b.ctypes.data_as(i32_ptr)
+        next_a_p = next_a.ctypes.data_as(i32_ptr)
+        next_b_p = next_b.ctypes.data_as(i32_ptr)
+    else:
+        grid_a: list[list[tuple[float, float]] | None] = [None] * (grid_w * grid_h)
+        grid_b: list[list[tuple[float, float]] | None] = [None] * (grid_w * grid_h)
+
+        def too_close(grid: list[list[tuple[float, float]] | None], x: float, y: float) -> bool:
+            gx = int(x * inv_cell) + 1
+            gy = int(y * inv_cell) + 1
+            row_prev = (gy - 1) * grid_w + gx
+            row_curr = gy * grid_w + gx
+            row_next = (gy + 1) * grid_w + gx
+            for idx in (
+                row_prev - 1, row_prev, row_prev + 1,
+                row_curr - 1, row_curr, row_curr + 1,
+                row_next - 1, row_next, row_next + 1,
+            ):
+                bucket = grid[idx]
+                if bucket is not None:
+                    for px, py in bucket:
+                        dx = px - x
+                        dy = py - y
+                        if dx * dx + dy * dy < sq:
+                            return True
+            return False
+
+        def insert(grid: list[list[tuple[float, float]] | None], x: float, y: float) -> None:
+            idx = (int(y * inv_cell) + 1) * grid_w + (int(x * inv_cell) + 1)
             bucket = grid[idx]
-            if bucket is not None:
-                for px, py in bucket:
-                    dx = px - x
-                    dy = py - y
-                    if dx * dx + dy * dy < sq:
-                        return True
-        return False
-
-    def insert(grid: list[list[tuple[float, float]] | None], x: float, y: float) -> None:
-        idx = (int(y * inv_cell) + 1) * grid_w + (int(x * inv_cell) + 1)
-        bucket = grid[idx]
-        if bucket is None:
-            grid[idx] = [(x, y)]
-        else:
-            bucket.append((x, y))
+            if bucket is None:
+                grid[idx] = [(x, y)]
+            else:
+                bucket.append((x, y))
 
     def accept(
         candidates: np.ndarray,
@@ -105,25 +238,35 @@ def sample_correspondences(
             valid = valid_a[ay_i, ax_i] & valid_b[by_i, bx_i]
             if not valid.any():
                 continue
-            ca_v = chunk_a[valid]
-            cb_v = chunk_b[valid]
-            for i in range(len(ca_v)):
-                if counts[kind] >= maximum or size >= max_points:
-                    break
-                ax = float(ca_v[i, 0])
-                ay = float(ca_v[i, 1])
-                bx = float(cb_v[i, 0])
-                by = float(cb_v[i, 1])
-                if size and (too_close(grid_a, ax, ay) or too_close(grid_b, bx, by)):
-                    continue
-                points_a[size, 0] = ax
-                points_a[size, 1] = ay
-                points_b[size, 0] = bx
-                points_b[size, 1] = by
-                insert(grid_a, ax, ay)
-                insert(grid_b, bx, by)
-                size += 1
-                counts[kind] += 1
+            ca_v = np.ascontiguousarray(chunk_a[valid], dtype=np.float32)
+            cb_v = np.ascontiguousarray(chunk_b[valid], dtype=np.float32)
+            if cpp_fn is not None:
+                limit = min(max_points, size + (maximum - counts[kind]))
+                new_size = int(cpp_fn(
+                    ca_v.ctypes.data_as(f_ptr), cb_v.ctypes.data_as(f_ptr), len(ca_v),
+                    pts_a_p, pts_b_p, head_a_p, head_b_p, next_a_p, next_b_p,
+                    size, limit, grid_w, inv_cell, sq,
+                ))
+                counts[kind] += new_size - size
+                size = new_size
+            else:
+                for i in range(len(ca_v)):
+                    if counts[kind] >= maximum or size >= max_points:
+                        break
+                    ax = float(ca_v[i, 0])
+                    ay = float(ca_v[i, 1])
+                    bx = float(cb_v[i, 0])
+                    by = float(cb_v[i, 1])
+                    if size and (too_close(grid_a, ax, ay) or too_close(grid_b, bx, by)):
+                        continue
+                    points_a[size, 0] = ax
+                    points_a[size, 1] = ay
+                    points_b[size, 0] = bx
+                    points_b[size, 1] = by
+                    insert(grid_a, ax, ay)
+                    insert(grid_b, bx, by)
+                    size += 1
+                    counts[kind] += 1
 
     if len(teacher_a):
         a_candidates = teacher_a[rng.permutation(len(teacher_a))].astype(np.float32)

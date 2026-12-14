@@ -1,36 +1,49 @@
-"""FP32 V4 trainer: CPU prefetcher, atomic checkpoint/resume, graceful stop, 0-cache validation."""
+"""FP32 V4 trainer: multi-process DataLoader, torch.compile, atomic checkpoint/resume, 0-cache val."""
 
 from __future__ import annotations
 
-from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import copy
 from datetime import datetime, timezone
 import json
 import math
-import os
 from pathlib import Path
 import random
 import signal
 import time
 from typing import Any
 
+import cv2
 import numpy as np
 import torch
+from torch.utils.data import DataLoader, Dataset
 import yaml
 
 from .config import load_config
 from .contract import contract_v1_json_spec
 from .correspondences import sample_correspondences
-from .data import PairGenerator, PairRequest, image_paths, prepare_pair_images
+from .data import (
+    PairGenerator,
+    PairRequest,
+    geometry_matrix_with_masks_cpu,
+    image_paths,
+    prepare_pair_images,
+    sample_online_hdr_params,
+    sample_online_wb,
+)
 from .eval_synthetic import evaluate_coco
 from .features import extract_keypoints_numpy
 from .losses import pair_losses
-from .model import RawFeatureExtractor, configure_fp32
+from .model import RawFeatureExtractor, configure_cpu_threads, configure_fp32
 from .noise import CanonELD
 from .schedules import matching_coefficient, sample_ratio, update_schedule
-from .sensor import sample_rgb_gain
-from .teacher import load_teacher, teacher_logits_only
+from .sensor import CANON_BLUE_GAIN, CANON_RED_GAIN, sample_rgb_gain
+from .teacher import TeacherLogitsWrapper, load_teacher, teacher_logits_only
 
 
 CHECKPOINT_FORMAT = "rawfeat.checkpoint.v2"
@@ -131,6 +144,10 @@ def _diff_dicts(saved: dict[str, Any], current: dict[str, Any], prefix: str = ""
     return diffs
 
 
+def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
+    return getattr(model, "_orig_mod", model)
+
+
 def build_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -141,6 +158,7 @@ def build_checkpoint(
     *,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
+    raw_model = _unwrap_model(model)
     effective_batch = config["batch_pairs"] * config["accumulation"]
     return {
         "format": CHECKPOINT_FORMAT,
@@ -148,7 +166,7 @@ def build_checkpoint(
         "phase": update_schedule(max(0, step - 1), config["schedule"])["phase"],
         "sample_cursor": int(step) * effective_batch,
         "scheduler": update_schedule(step, config["schedule"]),
-        "student": _to_cpu(model.state_dict()),
+        "student": _to_cpu(raw_model.state_dict()),
         "optimizer": _to_cpu(optimizer.state_dict()),
         "rng": capture_rng(device),
         "config": copy.deepcopy(config),
@@ -195,12 +213,13 @@ def load_resume_checkpoint(
     if state.get("sample_cursor") != step * effective_batch:
         raise RuntimeError("checkpoint sample_cursor disagrees with completed step")
 
-    model.load_state_dict(state["student"], strict=True)
+    raw_model = _unwrap_model(model)
+    raw_model.load_state_dict(state["student"], strict=True)
     optimizer.load_state_dict(state["optimizer"])
 
     det = config["schedule"]["detection_updates"]
     desc_warm = config["schedule"].get("descriptor_warmup", 0)
-    for name, param in model.named_parameters():
+    for name, param in raw_model.named_parameters():
         if name.startswith("descriptor.") or name.startswith("descriptor_skip."):
             expected = max(0, step - det)
         else:
@@ -237,46 +256,51 @@ def retain_checkpoints(output: Path, boundaries: set[int], *, keep_recent: int =
 
 
 def make_optimizer(model: RawFeatureExtractor, config: dict[str, Any]) -> torch.optim.AdamW:
+    raw = _unwrap_model(model)
     decay, no_decay = [], []
-    for module in model.modules():
+    for module in raw.modules():
         for name, param in module.named_parameters(recurse=False):
             (decay if isinstance(module, torch.nn.Conv2d) and name == "weight" else no_decay).append(param)
+    first_param = next(raw.parameters(), None)
+    use_fused = first_param is not None and first_param.device.type == "cuda"
     return torch.optim.AdamW(
         [{"params": decay, "weight_decay": config["weight_decay"]}, {"params": no_decay, "weight_decay": 0.0}],
         lr=config["schedule"]["lr_initial"],
         betas=(0.9, 0.999),
         eps=1e-8,
+        fused=use_fused,
     )
 
 
 def set_training_mode(model: RawFeatureExtractor, config: dict[str, Any], step: int = 0) -> None:
+    raw = _unwrap_model(model)
     sched = update_schedule(step, config["schedule"])
     active = sched["matching_weight"] > 0
     frozen = sched["backbone_frozen"]
-    has_dual = getattr(model, "s2_skip_mode", "none") == "dual"
+    has_dual = getattr(raw, "s2_skip_mode", "none") == "dual"
     if frozen:
-        model.eval()
-        model.requires_grad_(False)
-        for p in model.parameters():
+        raw.eval()
+        raw.requires_grad_(False)
+        for p in raw.parameters():
             p.grad = None
-        model.descriptor.train(True)
-        model.descriptor.requires_grad_(True)
+        raw.descriptor.train(True)
+        raw.descriptor.requires_grad_(True)
         if has_dual:
-            model.descriptor_skip.train(True)
-            model.descriptor_skip.requires_grad_(True)
+            raw.descriptor_skip.train(True)
+            raw.descriptor_skip.requires_grad_(True)
     else:
-        model.train(True)
-        model.requires_grad_(True)
-        model.descriptor.train(active)
-        model.descriptor.requires_grad_(active)
+        raw.train(True)
+        raw.requires_grad_(True)
+        raw.descriptor.train(active)
+        raw.descriptor.requires_grad_(active)
         if not active:
-            for p in model.descriptor.parameters():
+            for p in raw.descriptor.parameters():
                 p.grad = None
         if has_dual:
-            model.descriptor_skip.train(active)
-            model.descriptor_skip.requires_grad_(active)
+            raw.descriptor_skip.train(active)
+            raw.descriptor_skip.requires_grad_(active)
             if not active:
-                for p in model.descriptor_skip.parameters():
+                for p in raw.descriptor_skip.parameters():
                     p.grad = None
 
 
@@ -305,61 +329,87 @@ def training_request(
     return PairRequest(image, *values[:6], ratio_a, ratio_b, rgb_gain=rgb_gain, rgb_gain_b=rgb_gain_b), values[6]
 
 
-class _MicrobatchPrefetcher:
-    """Deterministic multi-threaded CPU prefetcher for crop_rgb + dual-view appearance."""
+def _worker_init_fn(_worker_id: int) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OMP_NUM_THREADS"] = "1"
+    cv2.setNumThreads(1)
+    torch.set_num_threads(1)
 
-    def __init__(
-        self,
-        paths: list[Path],
-        config: dict[str, Any],
-        start_step: int,
-        stop_step: int,
-        *,
-        workers: int = 8,
-        prefetch_microbatches: int = 4,
-    ) -> None:
-        self.paths = paths
+
+class _TrainingPairDataset(Dataset):
+    """Deterministic CPU worker dataset: crop, appearance, CPU geometry/masks, HDR & WB params."""
+
+    def __init__(self, paths: list[Path], config: dict[str, Any], start_step: int, stop_step: int) -> None:
+        self.paths = [str(p) for p in paths]
         self.config = config
-        self.batch_pairs = int(config["batch_pairs"])
-        self.accumulation = int(config["accumulation"])
-        self.effective_batch = self.batch_pairs * self.accumulation
-        self.stop_step = stop_step
-        self._next_step = start_step
-        self._next_micro = 0
-        self._executor = ThreadPoolExecutor(max_workers=workers)
-        self._queue: deque[tuple[int, int, list[PairRequest], list[int], list[Future]]] = deque()
-        for _ in range(prefetch_microbatches):
-            if not self._enqueue_one():
-                break
+        self.seed = int(config["seed"])
+        self.start_step = int(start_step)
+        self.effective_batch = int(config["batch_pairs"]) * int(config["accumulation"])
+        self.total_samples = max(0, int(stop_step) - self.start_step) * self.effective_batch
+        self.noop_prob = float(config.get("appearance_noop_prob", 0.40))
+        self.hdr_prob = float(config.get("hdr_prob", 0.30))
+        self.wb_random_prob = float(config.get("wb_random_prob", 0.35))
+        wb_r = config.get("wb_red_range", (1.10, 2.60))
+        wb_b = config.get("wb_blue_range", (1.10, 4.00))
+        self.wb_red_range = (float(wb_r[0]), float(wb_r[1]))
+        self.wb_blue_range = (float(wb_b[0]), float(wb_b[1]))
 
-    def _enqueue_one(self) -> bool:
-        if self._next_step >= self.stop_step:
-            return False
-        step_idx, micro = self._next_step, self._next_micro
-        cursor = step_idx * self.effective_batch + micro * self.batch_pairs
-        requests, corr_seeds, futures = [], [], []
-        noop_prob = float(self.config.get("appearance_noop_prob", 0.40))
-        for slot in range(self.batch_pairs):
-            req, cseed = training_request(self.paths, self.config["seed"], cursor + slot, step_idx, self.config)
-            requests.append(req)
-            corr_seeds.append(cseed)
-            futures.append(self._executor.submit(prepare_pair_images, req, appearance_noop_prob=noop_prob))
-        self._queue.append((step_idx, micro, requests, corr_seeds, futures))
-        self._next_micro += 1
-        if self._next_micro >= self.accumulation:
-            self._next_micro = 0
-            self._next_step += 1
-        return True
+    def __len__(self) -> int:
+        return self.total_samples
 
-    def next(self, expected_step: int, expected_micro: int) -> tuple[list[PairRequest], list[int], list[np.ndarray]]:
-        step_idx, micro, requests, corr_seeds, futures = self._queue.popleft()
-        if step_idx != expected_step or micro != expected_micro:
-            raise RuntimeError(f"prefetcher desync: got ({step_idx}, {micro}), expected ({expected_step}, {expected_micro})")
-        self._enqueue_one()
-        return requests, corr_seeds, [f.result() for f in futures]
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        step_idx = self.start_step + idx // self.effective_batch
+        sample_number = self.start_step * self.effective_batch + idx
+        req, corr_seed = training_request(self.paths, self.seed, sample_number, step_idx, self.config)
+        images = prepare_pair_images(req, appearance_noop_prob=self.noop_prob)
+        homography, valid_pixels, valid_cells = geometry_matrix_with_masks_cpu(req.geometry_seed)
+        hdr_params = (
+            sample_online_hdr_params(req.crop_seed, req.geometry_seed, homography, hdr_prob=self.hdr_prob)
+            if self.hdr_prob > 0.0
+            else None
+        )
+        if self.wb_random_prob > 0.0:
+            wb_r, wb_b, _ = sample_online_wb(
+                req.crop_seed,
+                req.appearance_a_seed,
+                wb_random_prob=self.wb_random_prob,
+                wb_red_range=self.wb_red_range,
+                wb_blue_range=self.wb_blue_range,
+            )
+        else:
+            wb_r, wb_b = CANON_RED_GAIN, CANON_BLUE_GAIN
+        return {
+            "images": images,
+            "homography": homography,
+            "valid_pixels": valid_pixels,
+            "valid_cells": valid_cells,
+            "rgb_gains": (req.rgb_gain, req.rgb_gain if req.rgb_gain_b is None else req.rgb_gain_b),
+            "wb_gains": (wb_r, wb_b),
+            "ratios": (req.ratio_a, req.ratio_b),
+            "noise_seeds": (req.noise_a_seed, req.noise_b_seed),
+            "clean": req.clean,
+            "corr_seed": corr_seed,
+            "hdr_params": hdr_params,
+        }
 
-    def close(self) -> None:
-        self._executor.shutdown(wait=False, cancel_futures=True)
+
+def _collate_training_pairs(items: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "images": torch.from_numpy(np.concatenate([x["images"] for x in items], axis=0)),
+        "homographies": torch.from_numpy(np.stack([x["homography"] for x in items], axis=0)),
+        "valid_pixels": torch.from_numpy(np.concatenate([x["valid_pixels"] for x in items], axis=0)),
+        "valid_cells": torch.from_numpy(np.concatenate([x["valid_cells"] for x in items], axis=0)),
+        "rgb_gains": torch.tensor([g for x in items for g in x["rgb_gains"]], dtype=torch.float32),
+        "wb_red": torch.tensor([x["wb_gains"][0] for x in items for _ in range(2)], dtype=torch.float32),
+        "wb_blue": torch.tensor([x["wb_gains"][1] for x in items for _ in range(2)], dtype=torch.float32),
+        "ratios": [r for x in items for r in x["ratios"]],
+        "noise_seeds": [s for x in items for s in x["noise_seeds"]],
+        "clean_flags": [x["clean"] for x in items],
+        "corr_seeds": [x["corr_seed"] for x in items],
+        "hdr_params": [x["hdr_params"] for x in items],
+    }
 
 
 def make_microbatch(
@@ -371,31 +421,40 @@ def make_microbatch(
     cursor: int,
     device: torch.device,
     *,
-    prefetched: tuple[list[PairRequest], list[int], list[np.ndarray]] | None = None,
+    cpu_batch: dict[str, Any] | None = None,
+    teacher_exec: torch.nn.Module | None = None,
 ) -> dict[str, Any]:
     active = matching_coefficient(step, config["schedule"]) > 0
-    if prefetched is None:
+    if cpu_batch is not None:
+        generated = generator.generate_from_cpu_batch(cpu_batch)
+        corr_seeds = cpu_batch["corr_seeds"]
+    else:
         requests, corr_seeds = [], []
         for slot in range(config["batch_pairs"]):
             req, cseed = training_request(paths, config["seed"], cursor + slot, step, config)
             requests.append(req)
             corr_seeds.append(cseed)
-        prepared_images = None
-    else:
-        requests, corr_seeds, prepared_images = prefetched
+        generated = generator.generate_batch(requests)
 
-    generated = generator.generate_batch(requests, prepared_images=prepared_images)
     matches: list[tuple[torch.Tensor, torch.Tensor]] | None = None
     corr_valid = generated.get("valid_pixels_corr", generated["valid_pixels"])
     with torch.no_grad():
-        logits = teacher_logits_only(teacher, generated["srgb_gray"])
+        logits = teacher_exec(generated["srgb_gray"]) if teacher_exec is not None else teacher_logits_only(teacher, generated["srgb_gray"])
         if active:
             keypoints = extract_keypoints_numpy(logits, valid=corr_valid[:, 0])
-            valid_np = corr_valid[:, 0].cpu().numpy()
-            orig_valid_np = (
-                generated["valid_pixels"][:, 0].cpu().numpy() if "valid_pixels_corr" in generated else valid_np
+            if cpu_batch is not None and "valid_pixels_corr" not in generated:
+                valid_np = cpu_batch["valid_pixels"][:, 0].numpy()
+                orig_valid_np = valid_np
+            else:
+                valid_np = corr_valid[:, 0].cpu().numpy()
+                orig_valid_np = (
+                    cpu_batch["valid_pixels"][:, 0].numpy()
+                    if cpu_batch is not None
+                    else (generated["valid_pixels"][:, 0].cpu().numpy() if "valid_pixels_corr" in generated else valid_np)
+                )
+            homographies_np = (
+                cpu_batch["homographies"].numpy() if cpu_batch is not None else generated["homographies"].cpu().numpy()
             )
-            homographies_np = generated["homographies"].cpu().numpy()
             matches = []
             for i, corr_seed in enumerate(corr_seeds):
                 try:
@@ -453,20 +512,21 @@ def train(
 
     device = torch.device(config["device"])
     torch.cuda.set_device(device)
+    configure_cpu_threads()
     configure_fp32()
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.deterministic = False
     random.seed(config["seed"])
     np.random.seed(config["seed"])
     torch.manual_seed(config["seed"])
     torch.cuda.manual_seed_all(config["seed"])
 
     paths = image_paths(config["coco_root"], "train2017")
-    student = RawFeatureExtractor(
+    raw_student = RawFeatureExtractor(
         bn_momentum=float(config["bn_momentum"]),
         s2_skip_mode=str(config["s2_skip_mode"]),
     ).to(device)
-    optimizer = make_optimizer(student, config)
+    optimizer = make_optimizer(raw_student, config)
     teacher = load_teacher(config["superpoint_repo"], device)
     generator = PairGenerator(
         CanonELD(config["eld_calibration"]),
@@ -484,7 +544,7 @@ def train(
     output.mkdir(parents=True, exist_ok=True)
     if resume is not None:
         resume_path = _resolve_resume_path(resume, output)
-        state = load_resume_checkpoint(resume_path, student, optimizer, config, device=device)
+        state = load_resume_checkpoint(resume_path, raw_student, optimizer, config, device=device)
         step = int(state["step"])
         clipped_count = int(state["clipped_count"])
         best_score = state.get("best_score")
@@ -495,7 +555,15 @@ def train(
     if stop < step:
         raise ValueError(f"max_updates ({stop}) precedes restored step ({step})")
 
-    set_training_mode(student, config, step)
+    use_compile = bool(config.get("compile", False))
+    student_exec: torch.nn.Module = torch.compile(raw_student, mode="default") if use_compile else raw_student
+    teacher_mod = TeacherLogitsWrapper(teacher).eval()
+    teacher_exec: torch.nn.Module = torch.compile(teacher_mod, mode="default") if use_compile else teacher_mod
+
+    set_training_mode(raw_student, config, step)
+    init_sched = update_schedule(step, config["schedule"])
+    current_mode_key = (init_sched["phase"], bool(init_sched["backbone_frozen"]), init_sched["matching_weight"] > 0)
+
     effective_batch = config["batch_pairs"] * config["accumulation"]
     accumulation = config["accumulation"]
     grad_clip = float(config["gradient_clip"])
@@ -525,15 +593,38 @@ def train(
     signal.signal(signal.SIGINT, _handle_stop)
     signal.signal(signal.SIGTERM, _handle_stop)
 
-    prefetcher = _MicrobatchPrefetcher(paths, config, step, stop)
+    prev_cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    num_workers = int(config.get("num_workers", 12))
+    loader_iter = None
+    clipped_count_t = torch.tensor(clipped_count, device=device, dtype=torch.int64)
     try:
+        if stop > step:
+            dataset = _TrainingPairDataset(paths, config, step, stop)
+            loader = DataLoader(
+                dataset,
+                batch_size=int(config["batch_pairs"]),
+                shuffle=False,
+                num_workers=num_workers,
+                collate_fn=_collate_training_pairs,
+                pin_memory=True,
+                persistent_workers=num_workers > 0,
+                prefetch_factor=2 if num_workers > 0 else None,
+                multiprocessing_context="forkserver" if num_workers > 0 else None,
+                worker_init_fn=_worker_init_fn if num_workers > 0 else None,
+                generator=torch.Generator().manual_seed(int(config["seed"]) + int(step)),
+            )
+            loader_iter = iter(loader)
         for step_index in range(step, stop):
             if stop_requested:
                 break
             started = time.perf_counter()
             schedule = update_schedule(step_index, config["schedule"])
             completed = step_index + 1
-            set_training_mode(student, config, step_index)
+            mode_key = (schedule["phase"], bool(schedule["backbone_frozen"]), schedule["matching_weight"] > 0)
+            if mode_key != current_mode_key:
+                set_training_mode(raw_student, config, step_index)
+                current_mode_key = mode_key
             for group in optimizer.param_groups:
                 group["lr"] = schedule["lr"]
             optimizer.zero_grad(set_to_none=True)
@@ -541,11 +632,15 @@ def train(
             loss_acc: dict[str, torch.Tensor | None] = {
                 k: None for k in ("det", "occupancy", "position", "gray", "match", "total")
             }
+            assert loader_iter is not None
             for micro in range(accumulation):
                 cursor = step_index * effective_batch + micro * config["batch_pairs"]
-                prefetched = prefetcher.next(step_index, micro)
-                batch = make_microbatch(generator, teacher, paths, config, step_index, cursor, device, prefetched=prefetched)
-                out = student(batch["packed"], compute_descriptors=schedule["matching_weight"] > 0)
+                cpu_batch = next(loader_iter)
+                batch = make_microbatch(
+                    generator, teacher, paths, config, step_index, cursor, device,
+                    cpu_batch=cpu_batch, teacher_exec=teacher_exec,
+                )
+                out = student_exec(batch["packed"], compute_descriptors=schedule["matching_weight"] > 0)
                 losses = pair_losses(
                     out,
                     batch["teacher_logits"],
@@ -568,12 +663,13 @@ def train(
                         v = val.detach()
                         loss_acc[name] = v if loss_acc[name] is None else (loss_acc[name] + v)
 
-            totals = {k: None if v is None else float(v / accumulation) for k, v in loss_acc.items()}
-            if totals["total"] is None or not math.isfinite(totals["total"]):
-                raise FloatingPointError(f"nonfinite loss at step {completed}")
+            if loss_acc["total"] is None:
+                raise FloatingPointError(f"missing total loss at step {completed}")
 
-            norm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), grad_clip, error_if_nonfinite=True))
-            clipped_count += int(norm > grad_clip)
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(raw_student.parameters(), grad_clip, error_if_nonfinite=True)
+            if not bool(torch.isfinite(loss_acc["total"]).item()):
+                raise FloatingPointError(f"nonfinite loss at step {completed}")
+            clipped_count_t.add_((grad_norm_t > grad_clip).to(torch.int64))
             optimizer.step()
             completed_step = completed
 
@@ -587,6 +683,11 @@ def train(
             if should_log:
                 torch.cuda.synchronize(device)
                 seconds = time.perf_counter() - started
+                totals = {k: None if v is None else float((v / accumulation).item()) for k, v in loss_acc.items()}
+                if totals["total"] is None or not math.isfinite(totals["total"]):
+                    raise FloatingPointError(f"nonfinite loss at step {completed}")
+                norm = float(grad_norm_t.item())
+                clipped_count = int(clipped_count_t.item())
                 row = {
                     "step": completed,
                     "phase": schedule["phase"],
@@ -618,7 +719,7 @@ def train(
             if should_validate:
                 rng_snap = capture_rng(device)
                 try:
-                    tested = copy.deepcopy(student).eval()
+                    tested = raw_student.deploy_copy()
                     val_summary = evaluate_coco(
                         tested,
                         mode="sym",
@@ -651,8 +752,10 @@ def train(
                 or new_best
             )
             if should_save:
+                if not should_log:
+                    clipped_count = int(clipped_count_t.item())
                 ckpt_path = output / f"checkpoint_step_{completed:06d}.pt"
-                payload = build_checkpoint(student, optimizer, config, completed, best_score, clipped_count, device=device)
+                payload = build_checkpoint(raw_student, optimizer, config, completed, best_score, clipped_count, device=device)
                 save_checkpoint(ckpt_path, payload)
                 _link_checkpoint(output, "latest.pt", ckpt_path)
                 if new_best:
@@ -661,7 +764,9 @@ def train(
                 if stop_requested:
                     break
     finally:
-        prefetcher.close()
+        if loader_iter is not None and hasattr(loader_iter, "_shutdown_workers"):
+            loader_iter._shutdown_workers()
+        cv2.setNumThreads(prev_cv_threads)
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
         metrics_log.close()

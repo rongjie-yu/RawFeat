@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
 from rawfeat.config import load_config
-from rawfeat.losses import detection_loss, gray_loss_v3, matching_loss, pair_losses
+from rawfeat.correspondences import _get_cpp_filter, sample_correspondences
+from rawfeat.losses import detection_loss, gray_loss_v3, matching_loss, matching_loss_batch, pair_losses
 from rawfeat.schedules import update_schedule
 
 
@@ -90,3 +92,59 @@ def test_losses_gradients_and_backbone_frozen_behavior() -> None:
     torch.testing.assert_close(out_c["total"], expected)
     out_c["total"].backward()
     assert logits.grad is not None and gray_pred.grad is not None
+
+
+def test_matching_loss_batch_matches_reference() -> None:
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    height, width = 480, 640
+    for counts in ([512, 512, 512, 512], [512, 237, 89, 410]):
+        torch.manual_seed(123)
+        base_desc = torch.nn.functional.normalize(torch.randn(8, 128, 60, 80, device=device), dim=1)
+        desc_ref = base_desc.clone().detach().requires_grad_(True)
+        desc_bat = base_desc.clone().detach().requires_grad_(True)
+        pairs = [
+            (
+                torch.rand((k, 2), device=device) * torch.tensor([width - 1.0, height - 1.0], device=device),
+                torch.rand((k, 2), device=device) * torch.tensor([width - 1.0, height - 1.0], device=device),
+            )
+            for k in counts
+        ]
+
+        loss_ref = torch.stack([
+            matching_loss(desc_ref[2 * i], desc_ref[2 * i + 1], a, b, height, width)
+            for i, (a, b) in enumerate(pairs)
+        ]).mean()
+        loss_bat = matching_loss_batch(desc_bat, pairs, height, width)
+
+        diff = abs(float(loss_ref.item()) - float(loss_bat.item()))
+        assert diff <= 1e-6, f"forward diff too large for counts={counts}: {diff}"
+
+        loss_ref.backward()
+        loss_bat.backward()
+        assert desc_bat.grad is not None and torch.isfinite(desc_bat.grad).all()
+        grad_diff = float((desc_ref.grad - desc_bat.grad).abs().max().item())
+        assert grad_diff <= 1e-5, f"grad diff too large for counts={counts}: {grad_diff}"
+
+
+def test_sample_correspondences_cpp_matches_python_exact() -> None:
+    assert _get_cpp_filter() is not None, "C++ spatial-hash extension should compile with g++"
+    valid = np.ones((480, 640), dtype=bool)
+    valid[:16, :] = valid[-16:, :] = valid[:, :16] = valid[:, -16:] = False
+    homographies = [
+        np.eye(3, dtype=np.float64),
+        np.array([[0.92, -0.11, 24.0], [0.09, 0.95, -14.0], [1.2e-4, -8.0e-5, 1.0]], dtype=np.float64),
+    ]
+    for seed, h_mat in enumerate(homographies):
+        data_rng = np.random.default_rng(100 + seed)
+        ta = np.column_stack((data_rng.uniform(20, 620, 900), data_rng.uniform(20, 460, 900))).astype(np.float32)
+        tb = np.column_stack((data_rng.uniform(20, 620, 900), data_rng.uniform(20, 460, 900))).astype(np.float32)
+
+        pa_cpp, pb_cpp, c_cpp = sample_correspondences(
+            ta, tb, h_mat, valid, valid, np.random.default_rng(777 + seed), _use_cpp=True
+        )
+        pa_py, pb_py, c_py = sample_correspondences(
+            ta, tb, h_mat, valid, valid, np.random.default_rng(777 + seed), _use_cpp=False
+        )
+        assert c_cpp == c_py
+        assert np.array_equal(pa_cpp, pa_py)
+        assert np.array_equal(pb_cpp, pb_py)

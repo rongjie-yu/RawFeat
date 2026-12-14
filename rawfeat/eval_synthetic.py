@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -15,7 +21,7 @@ import cv2
 import numpy as np
 import torch
 
-from .contract import CANON_WB_G_NORM, contract_from_bayer
+from .contract import CANON_WB_G_NORM, apply_contract, contract_from_bayer, estimate_gain, normalize_packed, pack_bayer_dn
 from .data import (
     HEIGHT,
     V3_RGB_GAIN,
@@ -27,7 +33,7 @@ from .data import (
 )
 from .features import extract_features
 from .metrics import pair_metrics
-from .model import configure_fp32, load_model
+from .model import configure_cpu_threads, configure_fp32, load_model
 from .noise import CanonELD
 from .sensor import BLACK_LEVEL, SIGNAL_RANGE, sample_bayer, sample_rgb_gain, unprocess_to_sensor_rgb
 
@@ -416,6 +422,7 @@ def evaluate_coco(
     eff_lowe = sel["lowe_ratio"] if lowe_ratio is ... else lowe_ratio
 
     device = next(model.parameters()).device
+    configure_cpu_threads()
     configure_fp32()
     manifest = json.loads(Path(manifest_path).read_text())
     digest = manifest_digest(manifest)
@@ -467,7 +474,8 @@ def evaluate_coco(
                     lmap = torch.stack((lmap_a, lmap_b), dim=0)
                     sig_clean = (base["clean_bayer_dn"] - BLACK_LEVEL).clamp_min(0.0)
 
-                for case, req in zip(img["cases"], reqs, strict=True):
+                noisy_cases: list[torch.Tensor] = []
+                for req in reqs:
                     if mode == "hdr":
                         assert lmap is not None and sig_clean is not None
                         r_a = 1.0 if req.clean else float(req.ratio_a)
@@ -483,21 +491,25 @@ def evaluate_coco(
                             ))
                     else:
                         noisy = generator.apply_dark_noise(base["clean_bayer_dn"], req)
+                    noisy_cases.append(noisy)
 
-                    packed_in, _ = contract_from_bayer(noisy, ref_bayer_dn=noisy[0:1], white_balance=wb_g_norm)
-                    dense = model(packed_in)
-                    feats = extract_features(
-                        dense["logits"],
-                        dense["descriptors"],
-                        valid=valid_gpu,
-                        threshold=eff_thresh,
-                        max_points=eff_max_pts,
-                        subpixel=subpixel,
-                    )
-                    np_feats = [
-                        {"points": v["points"].detach().cpu().numpy(), "descriptors": v["descriptors"].detach().cpu().numpy()}
-                        for v in feats
-                    ]
+                noisy_all = torch.cat(noisy_cases, dim=0)
+                p_all = normalize_packed(pack_bayer_dn(noisy_all))
+                g0_cases = estimate_gain(p_all[0::2], wb_g_norm)["g0"]
+                packed_all = apply_contract(p_all, wb_g_norm, g0_cases.repeat_interleave(2))
+                dense = model(packed_all)
+                feats = extract_features(
+                    dense["logits"],
+                    dense["descriptors"],
+                    valid=valid_gpu.repeat(len(reqs), 1, 1),
+                    threshold=eff_thresh,
+                    max_points=eff_max_pts,
+                    subpixel=subpixel,
+                )
+                for c_idx, case in enumerate(img["cases"]):
+                    fa, fb = feats[2 * c_idx], feats[2 * c_idx + 1]
+                    np_a = {"points": fa["points"].detach().cpu().numpy(), "descriptors": fa["descriptors"].detach().cpu().numpy()}
+                    np_b = {"points": fb["points"].detach().cpu().numpy(), "descriptors": fb["descriptors"].detach().cpu().numpy()}
                     meta = {
                         "image_position": pos,
                         "source": img["image"],
@@ -508,8 +520,8 @@ def evaluate_coco(
                     metric_futures.append(
                         metric_pool.submit(
                             _eval_coco_pair_cpu,
-                            np_feats[0],
-                            np_feats[1],
+                            np_a,
+                            np_b,
                             homography_np,
                             valid_np[0],
                             valid_np[1],
@@ -650,6 +662,7 @@ def evaluate_hpatches(
     eff_lowe = sel["lowe_ratio"]
 
     device = next(model.parameters()).device
+    configure_cpu_threads()
     configure_fp32()
     manifest = json.loads(Path(manifest_path).read_text())
     digest = manifest_digest(manifest)
@@ -677,36 +690,39 @@ def evaluate_hpatches(
             metric_futures = []
             for seq, prep_fut in zip(seq_list, prep_futures, strict=True):
                 rgb_list = prep_fut.result()
-                clean_bayers: list[torch.Tensor] = []
-                for rgb_np in rgb_list:
-                    rgb_t = torch.from_numpy(rgb_np).permute(2, 0, 1).unsqueeze(0).to(device)
-                    clean_bayers.append(sample_bayer(unprocess_to_sensor_rgb(rgb_t, rgb_gain=1.0))[0])
+                rgb_batch = torch.from_numpy(np.stack(rgb_list, axis=0)).permute(0, 3, 1, 2).to(device)
+                clean_bayers = sample_bayer(unprocess_to_sensor_rgb(rgb_batch, rgb_gain=1.0))
 
                 for cond in HP_CONDITIONS:
-                    noisy_list: list[torch.Tensor] = []
-                    for img, cb in zip(seq["images"], clean_bayers, strict=True):
-                        if cond == "clean":
-                            noisy_list.append(cb.clone())
-                        else:
-                            ratio = int(cond.removeprefix("ratio"))
-                            seed = int(img["noise_seeds"][cond])
-                            noisy_list.append(eld.apply(cb, ratio, seed, black_level=BLACK_LEVEL, rescale=False))
-                    ref_bayer = noisy_list[0]
-                    feats: dict[str, dict[str, np.ndarray]] = {}
-                    for img, noisy in zip(seq["images"], noisy_list, strict=True):
-                        packed, _ = contract_from_bayer(noisy[None], ref_bayer_dn=ref_bayer[None])
-                        dense = model(packed)
-                        out = extract_features(
-                            dense["logits"],
-                            dense["descriptors"],
-                            threshold=eff_thresh,
-                            max_points=eff_max_pts,
-                            subpixel=subpixel,
-                        )[0]
-                        feats[img["id"]] = {
+                    if cond == "clean":
+                        noisy_batch = clean_bayers
+                    else:
+                        ratio = int(cond.removeprefix("ratio"))
+                        noisy_batch = torch.stack(
+                            [
+                                eld.apply(
+                                    clean_bayers[i], ratio, int(img["noise_seeds"][cond]), black_level=BLACK_LEVEL, rescale=False
+                                )
+                                for i, img in enumerate(seq["images"])
+                            ],
+                            dim=0,
+                        )
+                    packed, _ = contract_from_bayer(noisy_batch, ref_bayer_dn=noisy_batch[0:1])
+                    dense = model(packed)
+                    outs = extract_features(
+                        dense["logits"],
+                        dense["descriptors"],
+                        threshold=eff_thresh,
+                        max_points=eff_max_pts,
+                        subpixel=subpixel,
+                    )
+                    feats: dict[str, dict[str, np.ndarray]] = {
+                        img["id"]: {
                             "points": out["points"].detach().cpu().numpy(),
                             "descriptors": out["descriptors"].detach().cpu().numpy(),
                         }
+                        for img, out in zip(seq["images"], outs, strict=True)
+                    }
                     metric_futures.append(
                         metric_pool.submit(_eval_hp_seq_cpu, seq["name"], seq["type"], cond, feats, seq["pairs"], eff_lowe)
                     )

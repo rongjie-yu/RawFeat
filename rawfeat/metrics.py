@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 
 def mutual_nearest(
@@ -98,16 +99,22 @@ def pair_metrics(
     b_warp = warp_points(points_b, np.linalg.inv(homography))
     visible_a = _visible(a_warp, valid_b) & _visible(points_a, valid_a)
     visible_b = _visible(b_warp, valid_a) & _visible(points_b, valid_b)
-    nearest_a = (
-        np.linalg.norm(a_warp[visible_a, None] - points_b[None], axis=2).min(axis=1)
-        if len(points_b) and visible_a.any()
-        else np.empty(0)
-    )
-    nearest_b = (
-        np.linalg.norm(b_warp[visible_b, None] - points_a[None], axis=2).min(axis=1)
-        if len(points_a) and visible_b.any()
-        else np.empty(0)
-    )
+    if len(points_b) and visible_a.any():
+        vis_a = a_warp[visible_a]
+        k_a = min(4, len(points_b))
+        _, idx_a = cKDTree(points_b).query(vis_a, k=k_a)
+        idx_a = np.asarray(idx_a, dtype=np.intp).reshape(len(vis_a), k_a)
+        nearest_a = np.linalg.norm(vis_a[:, None, :] - points_b[idx_a], axis=2).min(axis=1)
+    else:
+        nearest_a = np.empty(0, dtype=np.float32)
+    if len(points_a) and visible_b.any():
+        vis_b = b_warp[visible_b]
+        k_b = min(4, len(points_a))
+        _, idx_b = cKDTree(points_a).query(vis_b, k=k_b)
+        idx_b = np.asarray(idx_b, dtype=np.intp).reshape(len(vis_b), k_b)
+        nearest_b = np.linalg.norm(vis_b[:, None, :] - points_a[idx_b], axis=2).min(axis=1)
+    else:
+        nearest_b = np.empty(0, dtype=np.float32)
     repeat_a = float((nearest_a <= reprojection_threshold).mean()) if len(nearest_a) else 0.0
     repeat_b = float((nearest_b <= reprojection_threshold).mean()) if len(nearest_b) else 0.0
     repeatability = (repeat_a + repeat_b) / 2

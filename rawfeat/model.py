@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,14 @@ from torch.nn import functional as F
 
 
 DEPLOYMENT_FORMAT = "rawfeat.deployment.v1"
+
+
+def configure_cpu_threads() -> None:
+    """Apply multi-core CPU thread discipline to avoid BLAS/OpenMP/PyTorch oversubscription."""
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    torch.set_num_threads(min(8, max(1, (os.cpu_count() or 8) // 4)))
 
 
 def configure_fp32() -> None:

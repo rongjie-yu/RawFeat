@@ -48,3 +48,14 @@ def teacher_logits_only(teacher: torch.nn.Module, x: torch.Tensor) -> torch.Tens
         x = teacher.relu(teacher.conv4b(x))
         return teacher.convPb(teacher.relu(teacher.convPa(x)))
     return teacher(x)[0]
+
+
+class TeacherLogitsWrapper(torch.nn.Module):
+    """Thin nn.Module wrapper for clean torch.compile of teacher_logits_only."""
+
+    def __init__(self, teacher: torch.nn.Module) -> None:
+        super().__init__()
+        self.teacher = teacher
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return teacher_logits_only(self.teacher, x)

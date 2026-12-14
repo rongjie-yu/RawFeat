@@ -41,6 +41,12 @@ _THREAD_LOCAL = threading.local()
 _GEOMETRY_CACHE: dict[int, tuple[torch.nn.Module, torch.nn.Module, torch.Tensor, float]] = {}
 _FULL_VALID_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 _COORD_GRID_CACHE: dict[tuple[int, torch.dtype, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_KERNEL_17 = np.ones((17, 17), dtype=np.uint8)
+_ONES_F32 = np.ones((HEIGHT, WIDTH), dtype=np.float32)
+_FULL_ERODED_CPU = np.zeros((1, HEIGHT, WIDTH), dtype=bool)
+_FULL_ERODED_CPU[:, 8 : HEIGHT - 8, 8 : WIDTH - 8] = True
+_FULL_CELLS_CPU = np.zeros((HEIGHT // 8, WIDTH // 8), dtype=bool)
+_FULL_CELLS_CPU[1 : HEIGHT // 8 - 1, 1 : WIDTH // 8 - 1] = True
 
 
 def _device_key(device: torch.device) -> int:
@@ -150,6 +156,69 @@ def render_moffat_lmap(
         d_ellip_sq = (u / su).square() + (v / sv).square()
         acc = acc + float(light["A"]) * (1.0 + d_ellip_sq).pow(-float(light["beta"]))
     return acc * float(ambient)
+
+
+def render_moffat_lmaps_batch(
+    hdr_params: list[dict[str, Any] | None],
+    *,
+    height: int = HEIGHT,
+    width: int = WIDTH,
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[list[int], torch.Tensor | None]:
+    """Batch-render Moffat Lmaps for all active HDR views in one vectorized GPU pass."""
+    active_views: list[int] = []
+    ambients: list[float] = []
+    slots: list[int] = []
+    lx, ly, l_inv_su, l_inv_sv, l_cos, l_sin, l_beta, l_amp = [], [], [], [], [], [], [], []
+    for pair_idx, hdr_p in enumerate(hdr_params):
+        if hdr_p is None:
+            continue
+        for offset, amb_key, lights_key in ((0, "a_a", "lights_a"), (1, "a_b", "lights_b")):
+            slot = len(active_views)
+            active_views.append(2 * pair_idx + offset)
+            ambients.append(float(hdr_p[amb_key]))
+            for light in hdr_p[lights_key]:
+                su = float(light["s"])
+                sv = su * float(light["ar"])
+                theta = float(light["theta"])
+                slots.append(slot)
+                lx.append(float(light["x"]))
+                ly.append(float(light["y"]))
+                l_inv_su.append(1.0 / su)
+                l_inv_sv.append(1.0 / sv)
+                l_cos.append(math.cos(theta))
+                l_sin.append(math.sin(theta))
+                l_beta.append(float(light["beta"]))
+                l_amp.append(float(light["A"]))
+    if not active_views:
+        return active_views, None
+
+    grid_key = (_device_key(device), dtype, height, width)
+    grid = _COORD_GRID_CACHE.get(grid_key)
+    if grid is None:
+        ys = torch.arange(height, device=device, dtype=dtype).view(height, 1)
+        xs = torch.arange(width, device=device, dtype=dtype).view(1, width)
+        grid = (ys, xs)
+        _COORD_GRID_CACHE[grid_key] = grid
+    ys, xs = grid
+
+    m = len(active_views)
+    lmaps = torch.ones((m, height, width), device=device, dtype=dtype)
+    if slots:
+        lp = torch.tensor(
+            [lx, ly, l_inv_su, l_inv_sv, l_cos, l_sin, l_beta, l_amp], dtype=dtype
+        ).to(device=device, non_blocking=True)
+        slot_t = torch.tensor(slots, dtype=torch.long).to(device=device, non_blocking=True)
+        dx = xs.unsqueeze(0) - lp[0][:, None, None]
+        dy = ys.unsqueeze(0) - lp[1][:, None, None]
+        u = (dx * lp[4][:, None, None] + dy * lp[5][:, None, None]) * lp[2][:, None, None]
+        v = (-dx * lp[5][:, None, None] + dy * lp[4][:, None, None]) * lp[3][:, None, None]
+        contrib = lp[7][:, None, None] * (1.0 + u.square() + v.square()).pow(-lp[6][:, None, None])
+        lmaps.index_add_(0, slot_t, contrib)
+    amb_t = torch.tensor(ambients, dtype=dtype).to(device=device, non_blocking=True)
+    lmaps.mul_(amb_t[:, None, None])
+    return active_views, lmaps
 
 
 def sample_online_wb(
@@ -382,6 +451,49 @@ def _geometry_batch_with_masks(
     return torch.stack(homographies, dim=0), valid_pixels, valid_cells
 
 
+def geometry_matrix_with_masks_cpu(
+    seed: int,
+    max_attempts: int = 30,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """CPU-only Kornia v3b homography + float32 >=0.999 warp and 17x17 eroded valid masks."""
+    cpu = torch.device("cpu")
+    affine, perspective, dummy, min_cov = _geometry_modules(cpu)
+    for attempt in range(max_attempts):
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed + attempt)
+            p_aff = affine.generate_parameters(dummy.shape)
+            m_aff = affine.compute_transformation(dummy, p_aff, flags=affine.flags)
+            p_per = perspective.generate_parameters(dummy.shape)
+            m_per = perspective.compute_transformation(dummy, p_per, flags=perspective.flags)
+            h_f32 = (m_per @ m_aff)[0].numpy().astype(np.float32, copy=False)
+        h_f64 = h_f32.astype(np.float64)
+        try:
+            h_inv_f64 = np.linalg.inv(h_f64)
+        except np.linalg.LinAlgError:
+            continue
+        w_fwd = cv2.warpPerspective(
+            _ONES_F32, h_f64, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+        e_fwd = cv2.erode(
+            (w_fwd >= 0.999).astype(np.uint8), _KERNEL_17, borderType=cv2.BORDER_CONSTANT, borderValue=0
+        ).astype(bool)
+        if float(e_fwd.mean()) < min_cov:
+            continue
+        w_inv = cv2.warpPerspective(
+            _ONES_F32, h_inv_f64, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+        e_inv = cv2.erode(
+            (w_inv >= 0.999).astype(np.uint8), _KERNEL_17, borderType=cv2.BORDER_CONSTANT, borderValue=0
+        ).astype(bool)
+        if float(e_inv.mean()) < min_cov:
+            continue
+        cells_fwd = e_fwd.reshape(HEIGHT // 8, 8, WIDTH // 8, 8).all(axis=(1, 3))
+        valid_pixels = np.stack((_FULL_ERODED_CPU, e_fwd[None]), axis=0)
+        valid_cells = np.stack((_FULL_CELLS_CPU, cells_fwd), axis=0)
+        return h_f32, valid_pixels, valid_cells
+    raise RuntimeError(f"could not sample a geometric pair with >={min_cov:.0%} common coverage")
+
+
 class PairGenerator:
     """V4 online synthetic Raw pair generator for GPU training and 0-cache evaluation."""
 
@@ -462,49 +574,27 @@ class PairGenerator:
         ))
 
     @torch.no_grad()
-    def generate_batch(
+    def _synthesize_batch(
         self,
-        requests: list[PairRequest],
-        *,
-        prepared_images: list[np.ndarray] | None = None,
-        fixed_crop: bool = False,
+        srgb: torch.Tensor,
+        homographies: torch.Tensor,
+        valid_pixels: torch.Tensor,
+        valid_cells: torch.Tensor,
+        rgb_gains: torch.Tensor,
+        wb_red: torch.Tensor | None,
+        wb_blue: torch.Tensor | None,
+        hdr_params: list[dict[str, Any] | None] | None,
+        ratios: list[float],
+        noise_seeds: list[int],
+        clean_flags: list[bool],
     ) -> dict[str, Any]:
-        """Batched GPU synthesis for a V4 training microbatch."""
-        if prepared_images is None:
-            prepared_images = [
-                prepare_pair_images(req, fixed_crop=fixed_crop, appearance_noop_prob=self.appearance_noop_prob)
-                for req in requests
-            ]
-        b = len(requests)
-        images_all = np.concatenate(prepared_images, axis=0)
-        homographies, valid_pixels, valid_cells = _geometry_batch_with_masks(
-            [req.geometry_seed for req in requests], self.device
-        )
-        srgb = torch.from_numpy(images_all).to(self.device).permute(0, 3, 1, 2).contiguous().float() / 255
-        rgb_gains = torch.tensor(
-            [g for req in requests for g in (req.rgb_gain, req.rgb_gain if req.rgb_gain_b is None else req.rgb_gain_b)],
-            device=self.device,
-            dtype=srgb.dtype,
-        )
-
+        b = homographies.shape[0]
         wb_train: torch.Tensor | None = None
-        if self.wb_random_prob > 0.0:
-            wb_samples = [
-                sample_online_wb(
-                    req.crop_seed,
-                    req.appearance_a_seed,
-                    wb_random_prob=self.wb_random_prob,
-                    wb_red_range=self.wb_red_range,
-                    wb_blue_range=self.wb_blue_range,
-                )
-                for req in requests
-            ]
-            red_gains = torch.tensor([r for r, _, _ in wb_samples for _ in range(2)], device=self.device, dtype=srgb.dtype)
-            blue_gains = torch.tensor([bl for _, bl, _ in wb_samples for _ in range(2)], device=self.device, dtype=srgb.dtype)
-            wb_train_raw = anchored_white_balance(red_gains, blue_gains)
+        if wb_red is not None and wb_blue is not None:
+            wb_train_raw = anchored_white_balance(wb_red, wb_blue)
             assert isinstance(wb_train_raw, torch.Tensor)
             wb_train = wb_train_raw
-            sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=rgb_gains, red_gain=red_gains, blue_gain=blue_gains)
+            sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=rgb_gains, red_gain=wb_red, blue_gain=wb_blue)
         else:
             sensor = unprocess_to_sensor_rgb(srgb, rgb_gain=rgb_gains)
 
@@ -512,77 +602,70 @@ class PairGenerator:
         warped = kornia.geometry.transform.warp_perspective(
             torch.cat((srgb[1::2], sensor[1::2], ones), dim=1), homographies, (HEIGHT, WIDTH), align_corners=True
         )
-        srgb = srgb.clone()
-        sensor = sensor.clone()
         srgb[1::2] = warped[:, 0:3]
         sensor[1::2] = warped[:, 3:6] + (1.0 - warped[:, 6:7]) * BLACK_LEVEL
         gray_srgb = kornia.color.rgb_to_grayscale(srgb)
 
         valid_pixels_corr: torch.Tensor | None = None
-        if self.hdr_prob > 0.0:
+        if hdr_params is not None:
             orig_valid_pixels = valid_pixels
             orig_valid_cells = valid_cells
-            homographies_np = homographies.detach().cpu().numpy()
-            sat_masks = torch.zeros((2 * b, 1, HEIGHT, WIDTH), device=self.device, dtype=torch.bool)
-            sensor_hdr = sensor.clone()
-            for i, req in enumerate(requests):
-                hdr_p = sample_online_hdr_params(
-                    req.crop_seed,
-                    req.geometry_seed,
-                    homographies_np[i],
-                    hdr_prob=self.hdr_prob,
-                    height=HEIGHT,
-                    width=WIDTH,
-                )
-                if hdr_p is None:
-                    continue
-                lmap_a = render_moffat_lmap(hdr_p["a_a"], hdr_p["lights_a"], device=self.device, dtype=sensor.dtype)
-                lmap_b = render_moffat_lmap(hdr_p["a_b"], hdr_p["lights_b"], device=self.device, dtype=sensor.dtype)
-                for offset, lmap_v, ratio_raw in ((0, lmap_a, req.ratio_a), (1, lmap_b, req.ratio_b)):
-                    v = 2 * i + offset
-                    r_v = 1.0 if req.clean else float(ratio_raw)
-                    sig_clean = (sensor[v] - BLACK_LEVEL).clamp_min(0.0)
-                    sig_exposed = (sig_clean * lmap_v.unsqueeze(0)) / r_v
-                    adc_sat = sig_exposed.amax(dim=0, keepdim=True) >= SIGNAL_RANGE
-                    sig_sat = sig_exposed.clamp_max(SIGNAL_RANGE)
-                    if self.hdr_glare_cap > 0.0:
-                        sig_norm = (sig_sat * r_v) / SIGNAL_RANGE
-                        if wb_train is not None:
-                            w_r, w_g, w_b = wb_train[v, 0], wb_train[v, 1], wb_train[v, 3]
-                        else:
-                            w_r, w_g, w_b = WHITE_BALANCE[0], WHITE_BALANCE[1], WHITE_BALANCE[3]
-                        lum_pre_knee = 0.25 * (w_r * sig_norm[0] + 2.0 * w_g * sig_norm[1] + w_b * sig_norm[2])
-                        sat_masks[v] = adc_sat | (lum_pre_knee.unsqueeze(0) >= self.hdr_glare_cap)
+            active_views, lmaps = render_moffat_lmaps_batch(hdr_params, device=self.device, dtype=sensor.dtype)
+            if lmaps is not None:
+                m = len(active_views)
+                v_idx = torch.tensor(active_views, dtype=torch.long).to(device=self.device, non_blocking=True)
+                r_active_list = [1.0 if clean_flags[v // 2] else float(ratios[v]) for v in active_views]
+                r_active = torch.tensor(r_active_list, dtype=sensor.dtype).to(
+                    device=self.device, non_blocking=True
+                ).view(m, 1, 1, 1)
+                sig_clean = (sensor[v_idx] - BLACK_LEVEL).clamp_min(0.0)
+                sig_exposed = (sig_clean * lmaps.unsqueeze(1)) / r_active
+                adc_sat = sig_exposed.amax(dim=1, keepdim=True) >= SIGNAL_RANGE
+                sig_sat = sig_exposed.clamp_max(SIGNAL_RANGE)
+                if self.hdr_glare_cap > 0.0:
+                    sig_norm = (sig_sat * r_active) / SIGNAL_RANGE
+                    if wb_train is not None:
+                        wb_a = wb_train[v_idx]
+                        w_r, w_g, w_b = wb_a[:, 0:1, None, None], wb_a[:, 1:2, None, None], wb_a[:, 3:4, None, None]
                     else:
-                        sat_masks[v] = adc_sat
-                    sensor_hdr[v] = sig_sat * r_v + BLACK_LEVEL
-            sensor = sensor_hdr
-            cell_sat_frac = F.avg_pool2d(sat_masks.float(), 8, 8)[:, 0]
-            dead_cells = cell_sat_frac > 0.5
-            cand_cells = orig_valid_cells & (~dead_cells)
-            keep_cand = cand_cells.flatten(1).sum(dim=1) >= 16
-            valid_cells = torch.where(keep_cand[:, None, None], cand_cells, orig_valid_cells)
-            applied_dead_cells = dead_cells & keep_cand[:, None, None]
-            dead_pixels = applied_dead_cells[:, None].repeat_interleave(8, dim=2).repeat_interleave(8, dim=3)
-            valid_pixels_corr = orig_valid_pixels & (~dead_pixels)
+                        w_r, w_g, w_b = WHITE_BALANCE[0], WHITE_BALANCE[1], WHITE_BALANCE[3]
+                    lum_pre_knee = 0.25 * (w_r * sig_norm[:, 0:1] + 2.0 * w_g * sig_norm[:, 1:2] + w_b * sig_norm[:, 2:3])
+                    sat_active = adc_sat | (lum_pre_knee >= self.hdr_glare_cap)
+                else:
+                    sat_active = adc_sat
+                sat_masks = torch.zeros((2 * b, 1, HEIGHT, WIDTH), device=self.device, dtype=torch.bool)
+                sat_masks[v_idx] = sat_active
+                sensor[v_idx] = sig_sat * r_active + BLACK_LEVEL
+
+                cell_sat_frac = F.avg_pool2d(sat_masks.float(), 8, 8)[:, 0]
+                dead_cells = cell_sat_frac > 0.5
+                cand_cells = orig_valid_cells & (~dead_cells)
+                keep_cand = cand_cells.flatten(1).sum(dim=1) >= 16
+                valid_cells = torch.where(keep_cand[:, None, None], cand_cells, orig_valid_cells)
+                applied_dead_cells = dead_cells & keep_cand[:, None, None]
+                dead_pixels = applied_dead_cells[:, None].repeat_interleave(8, dim=2).repeat_interleave(8, dim=3)
+                valid_pixels_corr = orig_valid_pixels & (~dead_pixels)
+            else:
+                valid_pixels_corr = orig_valid_pixels
 
         bayer = sample_bayer(sensor)
         c_gray = clean_gray(sensor, white_balance=wb_train).clamp_max(1.0) if wb_train is not None else clean_gray(sensor)
 
-        noisy_views = []
-        ratios: list[float] = []
-        for i, req in enumerate(requests):
-            if req.clean:
-                noisy_views.extend((bayer[2 * i].clone(), bayer[2 * i + 1].clone()))
-            else:
-                noisy_views.append(
-                    self.eld.apply(bayer[2 * i], req.ratio_a, req.noise_a_seed, black_level=BLACK_LEVEL, rescale=True)
-                )
-                noisy_views.append(
-                    self.eld.apply(bayer[2 * i + 1], req.ratio_b, req.noise_b_seed, black_level=BLACK_LEVEL, rescale=True)
-                )
-            ratios.extend((req.ratio_a, req.ratio_b))
-        noisy = torch.stack(noisy_views, dim=0)
+        if not any(clean_flags):
+            noisy = self.eld.apply_batch(bayer, ratios, noise_seeds, black_level=BLACK_LEVEL, rescale=True)
+        elif all(clean_flags):
+            noisy = bayer
+        else:
+            noisy = bayer.clone()
+            noisy_idx = [v for v in range(2 * b) if not clean_flags[v // 2]]
+            idx_t = torch.tensor(noisy_idx, dtype=torch.long).to(device=self.device, non_blocking=True)
+            noisy[idx_t] = self.eld.apply_batch(
+                bayer[idx_t],
+                [ratios[v] for v in noisy_idx],
+                [noise_seeds[v] for v in noisy_idx],
+                black_level=BLACK_LEVEL,
+                rescale=True,
+            )
         packed = pack_student(noisy, white_balance=wb_train) if wb_train is not None else pack_student(noisy)
 
         valid_pixels_gray: torch.Tensor | None = None
@@ -606,3 +689,94 @@ class PairGenerator:
         if valid_pixels_gray is not None:
             batch["valid_pixels_gray"] = valid_pixels_gray
         return batch
+
+    @torch.no_grad()
+    def generate_from_cpu_batch(self, cpu_batch: dict[str, Any]) -> dict[str, Any]:
+        """Zero-sync GPU synthesis from pinned CPU tensors prepared in DataLoader workers."""
+        srgb = cpu_batch["images"].to(self.device, non_blocking=True).permute(0, 3, 1, 2).contiguous().float() * (
+            1.0 / 255.0
+        )
+        homographies = cpu_batch["homographies"].to(self.device, non_blocking=True)
+        valid_pixels = cpu_batch["valid_pixels"].to(self.device, non_blocking=True)
+        valid_cells = cpu_batch["valid_cells"].to(self.device, non_blocking=True)
+        rgb_gains = cpu_batch["rgb_gains"].to(self.device, non_blocking=True)
+        wb_red = cpu_batch["wb_red"].to(self.device, non_blocking=True) if self.wb_random_prob > 0.0 else None
+        wb_blue = cpu_batch["wb_blue"].to(self.device, non_blocking=True) if self.wb_random_prob > 0.0 else None
+        hdr_params = cpu_batch["hdr_params"] if self.hdr_prob > 0.0 else None
+        return self._synthesize_batch(
+            srgb,
+            homographies,
+            valid_pixels,
+            valid_cells,
+            rgb_gains,
+            wb_red,
+            wb_blue,
+            hdr_params,
+            cpu_batch["ratios"],
+            cpu_batch["noise_seeds"],
+            cpu_batch["clean_flags"],
+        )
+
+    @torch.no_grad()
+    def generate_batch(
+        self,
+        requests: list[PairRequest],
+        *,
+        prepared_images: list[np.ndarray] | None = None,
+        fixed_crop: bool = False,
+    ) -> dict[str, Any]:
+        """Batched GPU synthesis for a V4 training microbatch."""
+        if prepared_images is None:
+            prepared_images = [
+                prepare_pair_images(req, fixed_crop=fixed_crop, appearance_noop_prob=self.appearance_noop_prob)
+                for req in requests
+            ]
+        images_all = np.concatenate(prepared_images, axis=0)
+        homographies, valid_pixels, valid_cells = _geometry_batch_with_masks(
+            [req.geometry_seed for req in requests], self.device
+        )
+        srgb = torch.from_numpy(images_all).to(self.device).permute(0, 3, 1, 2).contiguous().float() * (1.0 / 255.0)
+        rgb_gains = torch.tensor(
+            [g for req in requests for g in (req.rgb_gain, req.rgb_gain if req.rgb_gain_b is None else req.rgb_gain_b)],
+            device=self.device,
+            dtype=srgb.dtype,
+        )
+        wb_red = wb_blue = None
+        if self.wb_random_prob > 0.0:
+            wb_samples = [
+                sample_online_wb(
+                    req.crop_seed,
+                    req.appearance_a_seed,
+                    wb_random_prob=self.wb_random_prob,
+                    wb_red_range=self.wb_red_range,
+                    wb_blue_range=self.wb_blue_range,
+                )
+                for req in requests
+            ]
+            wb_red = torch.tensor([r for r, _, _ in wb_samples for _ in range(2)], device=self.device, dtype=srgb.dtype)
+            wb_blue = torch.tensor([bl for _, bl, _ in wb_samples for _ in range(2)], device=self.device, dtype=srgb.dtype)
+        hdr_params: list[dict[str, Any] | None] | None = None
+        if self.hdr_prob > 0.0:
+            homographies_np = homographies.detach().cpu().numpy()
+            hdr_params = [
+                sample_online_hdr_params(
+                    req.crop_seed, req.geometry_seed, homographies_np[i], hdr_prob=self.hdr_prob, height=HEIGHT, width=WIDTH
+                )
+                for i, req in enumerate(requests)
+            ]
+        ratios = [r for req in requests for r in (req.ratio_a, req.ratio_b)]
+        noise_seeds = [s for req in requests for s in (req.noise_a_seed, req.noise_b_seed)]
+        clean_flags = [req.clean for req in requests]
+        return self._synthesize_batch(
+            srgb,
+            homographies,
+            valid_pixels,
+            valid_cells,
+            rgb_gains,
+            wb_red,
+            wb_blue,
+            hdr_params,
+            ratios,
+            noise_seeds,
+            clean_flags,
+        )

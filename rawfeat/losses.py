@@ -105,6 +105,56 @@ def matching_loss(
     return -(row + column).mean() / 2
 
 
+def matching_loss_batch(
+    descriptors: torch.Tensor,
+    correspondences: list[tuple[torch.Tensor, torch.Tensor]],
+    height: int,
+    width: int,
+    temperature: float = 0.1,
+) -> torch.Tensor:
+    """Batched symmetric bidirectional InfoNCE loss using one grid_sample and one bmm."""
+    b_size = len(correspondences)
+    if b_size == 0 or descriptors.shape[0] != 2 * b_size:
+        raise ValueError("student views and correspondence pairs disagree")
+    counts = [len(a) for a, _ in correspondences]
+    for (a, b), k in zip(correspondences, counts):
+        if k != len(b) or k == 0:
+            raise ValueError("a pair requires at least one valid correspondence")
+
+    k_max = max(counts)
+    same_len = all(k == k_max for k in counts)
+    if same_len:
+        pts_all = torch.stack([p for pair in correspondences for p in pair], dim=0).to(
+            device=descriptors.device, dtype=descriptors.dtype
+        )
+    else:
+        pts_all = descriptors.new_zeros((2 * b_size, k_max, 2))
+        for i, (pa, pb) in enumerate(correspondences):
+            k = len(pa)
+            pts_all[2 * i, :k] = pa
+            pts_all[2 * i + 1, :k] = pb
+
+    normalizer = pts_all.new_tensor([width, height])
+    grid = ((pts_all + 0.5) / normalizer * 2.0 - 1.0).unsqueeze(1)
+    sampled = F.grid_sample(descriptors, grid, mode="bilinear", align_corners=False)
+    sampled = F.normalize(sampled[:, :, 0, :].transpose(1, 2), dim=2)
+    sim = torch.bmm(sampled[0::2], sampled[1::2].transpose(1, 2)) / temperature
+
+    if same_len:
+        row = F.log_softmax(sim, dim=2).diagonal(dim1=1, dim2=2)
+        col = F.log_softmax(sim, dim=1).diagonal(dim1=1, dim2=2)
+        return -(row + col).mean() / 2
+
+    counts_t = torch.tensor(counts, device=sim.device, dtype=torch.long)
+    valid = torch.arange(k_max, device=sim.device)[None, :] < counts_t[:, None]
+    row_mask = valid[:, :, None] & (~valid[:, None, :])
+    col_mask = valid[:, None, :] & (~valid[:, :, None])
+    row = F.log_softmax(sim.masked_fill(row_mask, float("-inf")), dim=2).diagonal(dim1=1, dim2=2)
+    col = F.log_softmax(sim.masked_fill(col_mask, float("-inf")), dim=1).diagonal(dim1=1, dim2=2)
+    per_pair = -(torch.where(valid, row + col, torch.zeros_like(row)).sum(dim=1) / counts_t.to(sim.dtype)) / 2
+    return per_pair.mean()
+
+
 def pair_losses(
     student: dict[str, torch.Tensor],
     teacher_logits: torch.Tensor,
@@ -138,10 +188,7 @@ def pair_losses(
         if correspondences is None or student["logits"].shape[0] != 2 * len(correspondences):
             raise ValueError("student views and correspondence pairs disagree")
         height, width = clean_gray.shape[-2:]
-        matching = torch.stack([
-            matching_loss(student["descriptors"][2 * i], student["descriptors"][2 * i + 1], a, b, height, width)
-            for i, (a, b) in enumerate(correspondences)
-        ]).mean()
+        matching = matching_loss_batch(student["descriptors"], correspondences, height, width)
 
     if backbone_frozen:
         if matching is None:

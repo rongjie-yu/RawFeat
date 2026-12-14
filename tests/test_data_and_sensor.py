@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from rawfeat.correspondences import sample_correspondences
-from rawfeat.data import HEIGHT, WIDTH, PairGenerator, PairRequest
+from rawfeat.data import HEIGHT, WIDTH, PairGenerator, PairRequest, geometry_matrix_with_masks_cpu
 from rawfeat.noise import CanonELD
 from rawfeat.sensor import (
     BLACK_LEVEL,
@@ -61,6 +61,28 @@ def test_eld_determinism_and_rescale_modes() -> None:
     dark = eld.apply(clean, ratio=16.0, seed=123, black_level=BLACK_LEVEL, rescale=False)
     # Un-rescaled dark-raw mean should be centered near BLACK_LEVEL + 1000/16
     assert abs(float(dark.mean()) - (BLACK_LEVEL + 1000.0 / 16.0)) < 30.0
+
+    # Batched ELD determinism & distribution parity
+    clean_b = clean.unsqueeze(0).repeat(4, 1, 1)
+    b1 = eld.apply_batch(clean_b, [1.0, 4.0, 16.0, 64.0], [101, 102, 103, 104], black_level=BLACK_LEVEL, rescale=True)
+    b2 = eld.apply_batch(clean_b, [1.0, 4.0, 16.0, 64.0], [101, 102, 103, 104], black_level=BLACK_LEVEL, rescale=True)
+    torch.testing.assert_close(b1, b2, atol=0, rtol=0)
+    assert abs(float(b1[2].mean()) - (BLACK_LEVEL + 1000.0)) < 200.0
+
+
+def test_geometry_matrix_with_masks_cpu() -> None:
+    from rawfeat.data import _geometry_matrix_with_masks
+
+    for seed in (19, 42):
+        h, vp, vc = geometry_matrix_with_masks_cpu(seed)
+        h_ref, vp_ref, vc_ref = _geometry_matrix_with_masks(seed, torch.device("cpu"))
+        assert h.shape == (3, 3) and h.dtype == np.float32
+        assert vp.shape == (2, 1, HEIGHT, WIDTH) and vp.dtype == bool
+        assert vc.shape == (2, HEIGHT // 8, WIDTH // 8) and vc.dtype == bool
+        assert float(vp[1].mean()) >= 0.35
+        assert np.array_equal(h, h_ref.numpy())
+        assert int((vp != vp_ref.numpy()).sum()) == 0
+        assert int((vc != vc_ref.numpy()).sum()) == 0
 
 
 def test_sample_correspondences_spacing_and_mix() -> None:

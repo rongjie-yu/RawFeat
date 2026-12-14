@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import math
@@ -20,7 +27,7 @@ import torch
 
 from .contract import apply_contract, estimate_gain
 from .features import extract_features
-from .model import RawFeatureExtractor, configure_fp32, load_model
+from .model import RawFeatureExtractor, configure_cpu_threads, configure_fp32, load_model
 from .sensor import BLACK_LEVEL, WHITE_BALANCE, WHITE_LEVEL
 
 
@@ -616,6 +623,7 @@ def run_mid_eval(
     resume: bool = False,
 ) -> dict[str, Any]:
     """Run pipelined full-resolution MID evaluation with optional SSD staging and scene resume."""
+    configure_cpu_threads()
     configure_fp32()
     target_device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
     root = Path(mid_root)
@@ -663,7 +671,12 @@ def run_mid_eval(
     num_workers = max(1, int(workers))
     prefetch_limit = max(1, int(prefetch))
 
-    with ThreadPoolExecutor(max_workers=num_workers) as decode_pool, ThreadPoolExecutor(max_workers=num_workers) as pose_pool:
+    prev_cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    with ExitStack() as stack:
+        stack.callback(cv2.setNumThreads, prev_cv_threads)
+        decode_pool = stack.enter_context(ThreadPoolExecutor(max_workers=num_workers))
+        pose_pool = stack.enter_context(ThreadPoolExecutor(max_workers=num_workers))
         for s_idx, scene in enumerate(scene_list, start=1):
             if scene.name in existing:
                 reused = existing[scene.name]

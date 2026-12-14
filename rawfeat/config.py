@@ -44,6 +44,8 @@ OPTIONAL_DEFAULTS: dict[str, Any] = {
     "wb_blue_range": [1.10, 4.00],
     "gray_grad_weight": 2.0,
     "gray_min_ratio_weight": 0.2,
+    "num_workers": 12,
+    "compile": False,
 }
 
 REQUIRED_SCHEDULE_FIELDS = {
@@ -114,8 +116,12 @@ def load_config(path: str | Path) -> dict[str, Any]:
         "validation_images",
         "checkpoint_interval",
     ):
-        if not isinstance(config[key], int) or config[key] <= 0:
+        if not isinstance(config[key], int) or isinstance(config[key], bool) or config[key] <= 0:
             raise ValueError(f"{key} must be a positive integer")
+    if not isinstance(config["num_workers"], int) or isinstance(config["num_workers"], bool) or config["num_workers"] < 0:
+        raise ValueError("num_workers must be a non-negative integer")
+    if not isinstance(config["compile"], bool):
+        raise ValueError("compile must be a boolean")
     if float(config["gradient_clip"]) <= 0 or float(config["weight_decay"]) < 0:
         raise ValueError("gradient_clip must be positive and weight_decay non-negative")
 
