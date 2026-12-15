@@ -13,6 +13,15 @@ from torch.nn import functional as F
 
 
 DEPLOYMENT_FORMAT = "rawfeat.deployment.v1"
+SUPPORTED_ACTIVATIONS = ("relu", "silu")
+
+
+def _make_activation(activation: str) -> nn.Module:
+    if activation == "relu":
+        return nn.ReLU(inplace=False)
+    if activation == "silu":
+        return nn.SiLU(inplace=False)
+    raise ValueError(f"unsupported activation: {activation!r}")
 
 
 def configure_cpu_threads() -> None:
@@ -38,12 +47,14 @@ class RepVGGBlock(nn.Module):
         stride: int = 1,
         deploy: bool = False,
         bn_momentum: float = 0.01,
+        activation: str = "relu",
     ):
         super().__init__()
         self.in_channels = in_channels
         self.out_channels = out_channels
         self.stride = stride
-        self.relu = nn.ReLU(inplace=False)
+        self.activation = activation
+        self.act = _make_activation(activation)
         if deploy:
             self.fused = nn.Conv2d(in_channels, out_channels, 3, stride, 1, bias=True)
         else:
@@ -63,11 +74,11 @@ class RepVGGBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if hasattr(self, "fused"):
-            return self.relu(self.fused(x))
+            return self.act(self.fused(x))
         branches = self.conv3(x) + self.conv1(x)
         if self.identity is not None:
             branches = branches + self.identity(x)
-        return self.relu(branches)
+        return self.act(branches)
 
     @staticmethod
     def _fuse_conv_bn(branch: nn.Sequential) -> tuple[torch.Tensor, torch.Tensor]:
@@ -110,32 +121,36 @@ class RawFeatureExtractor(nn.Module):
         deploy: bool = False,
         bn_momentum: float = 0.01,
         s2_skip_mode: str = "dual",
+        activation: str = "relu",
     ):
         super().__init__()
         if s2_skip_mode not in ("none", "dual"):
             raise ValueError(f"unsupported s2_skip_mode: {s2_skip_mode!r}")
+        if activation not in SUPPORTED_ACTIVATIONS:
+            raise ValueError(f"unsupported activation: {activation!r}")
         self.s2_skip_mode = s2_skip_mode
+        self.activation = activation
         self.stage1 = nn.Sequential(
-            RepVGGBlock(4, 24, deploy=deploy, bn_momentum=bn_momentum),
-            RepVGGBlock(24, 24, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(4, 24, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
+            RepVGGBlock(24, 24, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
         )
         self.stage2 = nn.Sequential(
-            RepVGGBlock(24, 48, 2, deploy, bn_momentum=bn_momentum),
-            RepVGGBlock(48, 48, deploy=deploy, bn_momentum=bn_momentum),
-            RepVGGBlock(48, 48, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(24, 48, 2, deploy, bn_momentum=bn_momentum, activation=activation),
+            RepVGGBlock(48, 48, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
+            RepVGGBlock(48, 48, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
         )
         self.stage3 = nn.Sequential(
-            RepVGGBlock(48, 96, 2, deploy, bn_momentum=bn_momentum),
-            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
-            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
-            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(48, 96, 2, deploy, bn_momentum=bn_momentum, activation=activation),
+            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
+            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
+            RepVGGBlock(96, 96, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
         )
         self.detector = nn.Sequential(
-            RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
             nn.Conv2d(128, 65, 1),
         )
         self.descriptor = nn.Sequential(
-            RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum),
+            RepVGGBlock(96, 128, deploy=deploy, bn_momentum=bn_momentum, activation=activation),
             nn.Conv2d(128, 128, 1),
         )
         if s2_skip_mode == "dual":
@@ -154,7 +169,7 @@ class RawFeatureExtractor(nn.Module):
         self.auxiliary = auxiliary
         if auxiliary:
             self.gray_reduce = nn.Conv2d(48, 24, 1)
-            self.gray_conv = nn.Sequential(nn.Conv2d(48, 24, 3, padding=1), nn.ReLU(inplace=False))
+            self.gray_conv = nn.Sequential(nn.Conv2d(48, 24, 3, padding=1), _make_activation(activation))
             self.gray_output = nn.Conv2d(24, 4, 1)
         if not deploy:
             self._initialize()
@@ -240,30 +255,46 @@ def infer_s2_skip_mode(stored: dict[str, Any]) -> str:
     return "none"
 
 
+def infer_activation(stored: dict[str, Any]) -> str:
+    """Resolve activation from checkpoint config or deployment metadata (defaults to 'relu')."""
+    cfg = stored.get("config")
+    if isinstance(cfg, dict) and "activation" in cfg:
+        return str(cfg["activation"])
+    meta = stored.get("metadata")
+    if isinstance(meta, dict) and "activation" in meta:
+        return str(meta["activation"])
+    return "relu"
+
+
 def load_model(
     path: str | Path,
     device: torch.device | str = "cpu",
     *,
     deploy: bool = False,
 ) -> RawFeatureExtractor:
-    """Load any RawFeat training checkpoint (v1-v4) or fused deployment artifact with strict=True."""
+    """Load any RawFeat training checkpoint (v1-v5+) or fused deployment artifact with strict=True."""
     ckpt_path = Path(path)
     stored = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if not isinstance(stored, dict):
         raise RuntimeError(f"not a valid RawFeat checkpoint: {ckpt_path}")
 
     s2_skip_mode = infer_s2_skip_mode(stored)
+    activation = infer_activation(stored)
     state_dict = stored["student"] if "student" in stored else stored
     is_deployed = stored.get("format") == DEPLOYMENT_FORMAT or any(
         k.endswith(".fused.weight") for k in state_dict
     )
     if is_deployed:
-        model = RawFeatureExtractor(auxiliary=False, deploy=True, s2_skip_mode=s2_skip_mode)
+        model = RawFeatureExtractor(
+            auxiliary=False, deploy=True, s2_skip_mode=s2_skip_mode, activation=activation
+        )
         model.load_state_dict(state_dict, strict=True)
         return model.eval().to(device)
 
     has_gray = any(k.startswith("gray_") for k in state_dict)
-    model = RawFeatureExtractor(auxiliary=has_gray, deploy=False, s2_skip_mode=s2_skip_mode)
+    model = RawFeatureExtractor(
+        auxiliary=has_gray, deploy=False, s2_skip_mode=s2_skip_mode, activation=activation
+    )
     model.load_state_dict(state_dict, strict=True)
     model.eval()
     if deploy:

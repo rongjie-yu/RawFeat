@@ -17,6 +17,7 @@ from .model import (
     RawFeatureExtractor,
     RepVGGBlock,
     configure_fp32,
+    infer_activation,
     infer_s2_skip_mode,
     load_model,
 )
@@ -101,6 +102,7 @@ def deployment_structure(model: torch.nn.Module) -> dict[str, Any]:
         "branch_block_indices": branch_blocks,
         "gray_modules": gray_modules,
         "s2_skip_mode": s2_skip_mode,
+        "activation": str(getattr(model, "activation", "relu")),
         "fused_s2_skips": fused_skips,
         "residual_bn_count": residual_bn,
         "auxiliary": bool(getattr(model, "auxiliary", False)),
@@ -212,6 +214,7 @@ def export_deployment(
     if not isinstance(stored, dict) or "student" not in stored:
         raise RuntimeError(f"not a valid RawFeat checkpoint: {ckpt_path}")
     s2_skip_mode = infer_s2_skip_mode(stored)
+    activation = infer_activation(stored)
     is_already_deployed = stored.get("format") == DEPLOYMENT_FORMAT
     source_step = stored.get("metadata", {}).get("source_step") if is_already_deployed else stored.get("step")
 
@@ -242,6 +245,7 @@ def export_deployment(
         "gray_removed": True,
         "auxiliary": False,
         "s2_skip_mode": s2_skip_mode,
+        "activation": activation,
         "repvgg_block_count": structure["repvgg_block_count"],
         "fused_repvgg_block_count": structure["fused_block_count"],
         "parameter_count": structure["parameter_count"],

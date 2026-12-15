@@ -34,6 +34,7 @@ OPTIONAL_DEFAULTS: dict[str, Any] = {
     "validation_lowe_ratio": 0.9,
     "bn_momentum": 0.01,
     "s2_skip_mode": "dual",
+    "activation": "relu",
     "appearance_noop_prob": 0.40,
     "ratio_tie_prob": 1.0,
     "hdr_prob": 0.30,
@@ -86,6 +87,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise ValueError("mode must be 'formal' or 'smoke'")
     if config["s2_skip_mode"] not in ("none", "dual"):
         raise ValueError("s2_skip_mode must be 'none' or 'dual'")
+    if config["activation"] not in ("relu", "silu"):
+        raise ValueError("activation must be 'relu' or 'silu'")
     if not (0.0 < float(config["bn_momentum"]) <= 1.0):
         raise ValueError("bn_momentum must lie in (0, 1]")
     for key in ("appearance_noop_prob", "ratio_tie_prob", "hdr_prob", "wb_random_prob"):

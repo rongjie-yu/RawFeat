@@ -49,7 +49,7 @@ from .teacher import TeacherLogitsWrapper, load_teacher, teacher_logits_only
 CHECKPOINT_FORMAT = "rawfeat.checkpoint.v2"
 CONTRACT_KEYS = (
     "mode", "seed", "batch_pairs", "accumulation", "weight_decay", "gradient_clip",
-    "s2_skip_mode", "ratio_tie_prob", "hdr_prob", "hdr_glare_cap",
+    "s2_skip_mode", "activation", "ratio_tie_prob", "hdr_prob", "hdr_glare_cap",
     "student_soft_knee", "wb_random_prob", "wb_red_range", "wb_blue_range", "schedule",
 )
 
@@ -128,7 +128,9 @@ def restore_rng(state: dict[str, Any], device: torch.device | str | None = None)
 
 
 def _core_contract(config: dict[str, Any]) -> dict[str, Any]:
-    return {key: copy.deepcopy(config[key]) for key in CONTRACT_KEYS if key in config}
+    out = {key: copy.deepcopy(config[key]) for key in CONTRACT_KEYS if key in config}
+    out.setdefault("activation", "relu")
+    return out
 
 
 def _diff_dicts(saved: dict[str, Any], current: dict[str, Any], prefix: str = "") -> list[str]:
@@ -525,6 +527,7 @@ def train(
     raw_student = RawFeatureExtractor(
         bn_momentum=float(config["bn_momentum"]),
         s2_skip_mode=str(config["s2_skip_mode"]),
+        activation=str(config["activation"]),
     ).to(device)
     optimizer = make_optimizer(raw_student, config)
     teacher = load_teacher(config["superpoint_repo"], device)

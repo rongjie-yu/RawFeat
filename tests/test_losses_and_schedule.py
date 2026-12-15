@@ -25,7 +25,22 @@ def test_v4_and_smoke_configs_load() -> None:
 
     smoke = load_config("configs/smoke.yaml")
     assert smoke["mode"] == "smoke"
+    assert smoke["activation"] == "relu"
     assert smoke["schedule"]["updates"] == 20
+
+    v5 = load_config("configs/v5.yaml")
+    assert v5["activation"] == "relu"
+    v6 = load_config("configs/v6.yaml")
+    assert v6["activation"] == "silu"
+    assert v6["batch_pairs"] == 16 and v6["accumulation"] == 1
+
+
+def test_config_rejects_invalid_activation(tmp_path: Path) -> None:
+    cfg = Path("configs/smoke.yaml").read_text() + "activation: gelu\n"
+    bad = tmp_path / "bad_act.yaml"
+    bad.write_text(cfg)
+    with pytest.raises(ValueError, match="activation"):
+        load_config(bad)
 
 
 def test_config_rejects_legacy_unknown_keys(tmp_path: Path) -> None:
