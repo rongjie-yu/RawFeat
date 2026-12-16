@@ -40,6 +40,7 @@ from .eval_synthetic import evaluate_coco
 from .features import extract_keypoints_numpy
 from .losses import pair_losses
 from .model import RawFeatureExtractor, configure_cpu_threads, configure_fp32
+from .muon import MoonlightMuon, MuonAdamW
 from .noise import CanonELD
 from .schedules import matching_coefficient, sample_ratio, update_schedule
 from .sensor import CANON_BLUE_GAIN, CANON_RED_GAIN, sample_rgb_gain
@@ -48,7 +49,7 @@ from .teacher import TeacherLogitsWrapper, load_teacher, teacher_logits_only
 
 CHECKPOINT_FORMAT = "rawfeat.checkpoint.v2"
 CONTRACT_KEYS = (
-    "mode", "seed", "batch_pairs", "accumulation", "weight_decay", "gradient_clip",
+    "mode", "seed", "optimizer", "batch_pairs", "accumulation", "weight_decay", "gradient_clip",
     "s2_skip_mode", "activation", "ratio_tie_prob", "hdr_prob", "hdr_glare_cap",
     "student_soft_knee", "wb_random_prob", "wb_red_range", "wb_blue_range", "schedule",
 )
@@ -130,6 +131,7 @@ def restore_rng(state: dict[str, Any], device: torch.device | str | None = None)
 def _core_contract(config: dict[str, Any]) -> dict[str, Any]:
     out = {key: copy.deepcopy(config[key]) for key in CONTRACT_KEYS if key in config}
     out.setdefault("activation", "relu")
+    out.setdefault("optimizer", "adamw")
     return out
 
 
@@ -152,7 +154,7 @@ def _unwrap_model(model: torch.nn.Module) -> torch.nn.Module:
 
 def build_checkpoint(
     model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: torch.optim.Optimizer | MuonAdamW,
     config: dict[str, Any],
     step: int,
     best_score: float | None,
@@ -196,7 +198,7 @@ def _resolve_resume_path(resume: str | Path, output_dir: Path) -> Path:
 def load_resume_checkpoint(
     path: str | Path,
     model: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: torch.optim.Optimizer | MuonAdamW,
     config: dict[str, Any],
     *,
     device: torch.device | str | None = None,
@@ -221,15 +223,16 @@ def load_resume_checkpoint(
 
     det = config["schedule"]["detection_updates"]
     desc_warm = config["schedule"].get("descriptor_warmup", 0)
+    states = optimizer.state
     for name, param in raw_model.named_parameters():
         if name.startswith("descriptor.") or name.startswith("descriptor_skip."):
             expected = max(0, step - det)
         else:
             frozen_steps = max(0, min(step, det + desc_warm) - det)
             expected = step - frozen_steps
-        actual = int(optimizer.state[param]["step"]) if optimizer.state[param] else 0
+        actual = int(states[param]["step"]) if states.get(param) else 0
         if actual != expected:
-            raise RuntimeError(f"per-parameter Adam step mismatch for {name}: {actual} != {expected}")
+            raise RuntimeError(f"per-parameter optimizer step mismatch for {name}: {actual} != {expected}")
     restore_rng(state["rng"], device=device)
     return state
 
@@ -257,21 +260,32 @@ def retain_checkpoints(output: Path, boundaries: set[int], *, keep_recent: int =
             p.unlink()
 
 
-def make_optimizer(model: RawFeatureExtractor, config: dict[str, Any]) -> torch.optim.AdamW:
+def make_optimizer(model: RawFeatureExtractor, config: dict[str, Any]) -> torch.optim.AdamW | MuonAdamW:
     raw = _unwrap_model(model)
-    decay, no_decay = [], []
-    for module in raw.modules():
+    use_muon = config.get("optimizer") == "muon_adamw"
+    # Keep the input block and the three final projections on AdamW.
+    outer = ("stage1.0.", "detector.1", "descriptor.1", "gray_output")
+    hidden, decay, no_decay = [], [], []
+    for path, module in raw.named_modules():
         for name, param in module.named_parameters(recurse=False):
-            (decay if isinstance(module, torch.nn.Conv2d) and name == "weight" else no_decay).append(param)
+            if not isinstance(module, torch.nn.Conv2d) or name != "weight":
+                no_decay.append(param)
+            elif use_muon and not path.startswith(outer):
+                hidden.append(param)
+            else:
+                decay.append(param)
     first_param = next(raw.parameters(), None)
     use_fused = first_param is not None and first_param.device.type == "cuda"
-    return torch.optim.AdamW(
+    adamw = torch.optim.AdamW(
         [{"params": decay, "weight_decay": config["weight_decay"]}, {"params": no_decay, "weight_decay": 0.0}],
         lr=config["schedule"]["lr_initial"],
         betas=(0.9, 0.999),
         eps=1e-8,
         fused=use_fused,
     )
+    if use_muon:
+        return MuonAdamW(MoonlightMuon(hidden, config["schedule"]["lr_initial"], config["weight_decay"]), adamw)
+    return adamw
 
 
 def set_training_mode(model: RawFeatureExtractor, config: dict[str, Any], step: int = 0) -> None:

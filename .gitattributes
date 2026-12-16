@@ -9,3 +9,5 @@ weights/v5/*.pt binary
 weights/v5/*.onnx binary
 weights/v6/*.pt binary
 weights/v6/*.onnx binary
+weights/v7/*.pt binary
+weights/v7/*.onnx binary

@@ -29,6 +29,7 @@ REQUIRED_FIELDS = {
 }
 
 OPTIONAL_DEFAULTS: dict[str, Any] = {
+    "optimizer": "adamw",
     "validation_manifest": "manifests/coco_val2017_seed2027_sym.json",
     "validation_threshold": 0.0005,
     "validation_lowe_ratio": 0.9,
@@ -83,6 +84,8 @@ def load_config(path: str | Path) -> dict[str, Any]:
     for key, default in OPTIONAL_DEFAULTS.items():
         config.setdefault(key, default if not isinstance(default, list) else list(default))
 
+    if config["optimizer"] not in ("adamw", "muon_adamw"):
+        raise ValueError("optimizer must be adamw or muon_adamw")
     if config["mode"] not in ("formal", "smoke"):
         raise ValueError("mode must be 'formal' or 'smoke'")
     if config["s2_skip_mode"] not in ("none", "dual"):

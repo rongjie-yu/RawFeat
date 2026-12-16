@@ -1,15 +1,29 @@
-# RawFeat V6
+# RawFeat V7
 
 **RawFeat** is a lightweight RepVGG-based local feature extractor operating directly on **single-frame 4-channel packed Bayer RAW** images (`[N, 4, H/2, W/2]`) without an external ISP. It predicts SuperPoint-compatible 65-channel detector logits and 128-D L2-normalized descriptors at `1/8` full-Bayer resolution (`1/4` packed resolution).
 
 ![RawFeat Architecture](docs/figures/rawfeat_architecture.png)
 
-## Highlights (V6)
+## V7 release
 
-- **Multi-Scale RepVGG + SiLU Architecture**: 11 RepVGG blocks (`SiLU` activation, replacing `ReLU` from V5) + dual Stage 2 (`1/4` res) `pixel_unshuffle` skip projections (`detector_skip`, `descriptor_skip`) that fuse cleanly into `632,161` FP32 deployment parameters (`56` ONNX nodes, `2.54 MB`, 0 residual BN, 0 gray head, `2.46 ms` @ Blackfly `1104×1600` vs V5 `2.28 ms`). Backward-compatible `load_model()` auto-detects `activation` (`relu` for v1–v5, `silu` for v6) and `s2_skip_mode`.
-- **Full-Batch Strict-FP32 Training (`16×1`)**: Keeps the exact physical Raw synthesis (Brooks Unprocessing, black-level-fixed `CanonELD`, Moffat HDR glare, soft-knee `0.35`, online WB randomization, `v3b` homographies) and losses, trained for 100k steps in strict FP32 (`batch_pairs=16, accumulation=1`, `8h 25m`, `67 MB` disk footprint).
-- **Causal Single-Frame Input Contract (`Contract V1`)**: Deterministic log-average luminance gain + 2nd-difference noise ceiling + C1 Reinhard soft knee (`rawfeat/contract.py`, `weights/v6/contract_v1.json`).
-- **Zero-Cache GPU Evaluation**: All 4 synthetic benchmarks (`coco-sym`, `coco-hdr`, `coco-highwb`, `hpatches`) run deterministically on-the-fly with **0 GB disk cache**, alongside full-resolution real-camera **MID** CR2 evaluation.
+**[Download V7 PyTorch](weights/v7/deployment_step_080000.pt) · [Dynamic ONNX](weights/v7/deployment_step_080000.onnx) · [Training checkpoint](weights/v7/checkpoint_step_080000.pt)**
+
+V7 trains the V6 SiLU network with Moonlight Muon on hidden convolutions and AdamW on the remaining parameters. The fused model keeps the same 632,161 parameters, dual Stage 2 skips and [Contract V1 preprocessing](weights/v7/contract_v1.json).
+
+The trainer selected **step 80,000** by its phase C COCO-sym validation H-AUC@5 of **75.27%** on 256 images. MID was evaluated independently after selection. See [V7 weights and validation details](weights/v7/README.md) for both checkpoints.
+
+### Real-camera MID results
+
+All models use the same 768 full-resolution CR2 pairs across 16 scenes with `hdr_slam_auto` and strict FP32.
+
+| Model | N@5° | N@10° | N@20° | N@30° |
+|---|---:|---:|---:|---:|
+| **V7 training best · 80k** | 52.47% | 63.15% | 68.49% | 69.79% |
+| V7 final · 100k | 52.47% | 62.24% | 67.58% | 70.31% |
+| [V6 training best · 90k](weights/v6/README.md) | 52.21% | 63.41% | 67.32% | 69.14% |
+
+<details>
+<summary>Previous V6 and V5 benchmark results</summary>
 
 ## Verified V6 vs V5 Benchmark Results
 
@@ -34,6 +48,8 @@ Evaluated in strict FP32 (`TF32` disabled) using the preferred release checkpoin
 
 See [weights/v6/README.md](weights/v6/README.md), [weights/v5/README.md](weights/v5/README.md), and [docs/formal_v4_training_and_evaluation_report_20261213.md](docs/formal_v4_training_and_evaluation_report_20261213.md) for release histories and ablations.
 
+</details>
+
 ## Setup
 
 ```bash
@@ -47,26 +63,26 @@ bash scripts/fetch_assets.sh   # SuperPoint teacher + Canon EOS 5D4 ELD calibrat
 All workflows are unified under `python -m rawfeat`:
 
 ```bash
-# 1. Train V6 (100k formal, SiLU + 16x1) or fast smoke; supports --resume auto
-python -m rawfeat train --config configs/v6.yaml
+# 1. Train V7 (100k formal, SiLU + 16x1) or fast smoke; supports --resume auto
+python -m rawfeat train --config configs/v7.yaml
 python -m rawfeat train --config configs/smoke.yaml
 
 # 2. Evaluate on 4 synthetic benchmarks (0 GB disk cache)
 python -m rawfeat eval \
-  --checkpoint weights/v6/deployment_step_090000.pt \
+  --checkpoint weights/v7/deployment_step_080000.pt \
   --benchmark all \
   --protocol deploy
 
 # 3. Evaluate on real full-resolution MID CR2 scenes
 python -m rawfeat eval-mid \
-  --checkpoint weights/v6/deployment_step_090000.pt \
+  --checkpoint weights/v7/deployment_step_080000.pt \
   --mid-root /homes/rongjie/datasets/mid \
   --output-dir outputs/mid_eval
 
 # 4. Export fused deployment .pt, dynamic ONNX (opset 17), and contract_v1.json
 python -m rawfeat export \
-  --checkpoint weights/v6/checkpoint_step_090000.pt \
-  --output outputs/deploy_v6/deployment.pt \
+  --checkpoint weights/v7/checkpoint_step_080000.pt \
+  --output outputs/deploy_v7/deployment.pt \
   --force
 
 # 5. Rebuild evaluation manifests (already committed under manifests/)
@@ -77,11 +93,11 @@ python -m rawfeat manifest --dataset hpatches --output manifests/hpatches_synthe
 ## Repository Layout
 
 ```text
-rawfeat/          Core package (model, sensor, noise, contract, data, losses, schedules, train, export, eval_synthetic, eval_mid, cli)
-configs/          v6.yaml (100k, SiLU + 16x1), v5.yaml (100k, ReLU + 16x1), v4.yaml (100k, 4x4), and smoke.yaml
+rawfeat/          Core package (model, sensor, noise, contract, data, losses, schedules, muon, train, export, eval_synthetic, eval_mid, cli)
+configs/          v7.yaml (Moonlight Muon + AdamW), v6.yaml (AdamW), v5.yaml (100k, ReLU + 16x1), v4.yaml (100k, 4x4), and smoke.yaml
 manifests/        Deterministic evaluation manifests (COCO-sym, HPatches)
-weights/          Released checkpoints and fused exports (v1–v6; load_model auto-detects activation & s2_skip_mode)
+weights/          Released checkpoints and fused exports (v1–v7, load_model auto-detects activation & s2_skip_mode)
 scripts/          fetch_assets.sh and download_mid.py
-tests/            6 focused unit & integration test suites
+tests/            7 focused unit & integration test suites
 docs/             Architecture figures and V4 evaluation report
 ```
